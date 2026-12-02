@@ -45,10 +45,12 @@ ACTION="${1:-install}"
 if [[ $# -eq 0 ]] && { [[ "$(basename "$0")" == "sbc" ]] || [[ "$(basename "$0")" == "sbox" ]]; }; then
   ACTION="menu"
 fi
-SCRIPT_VERSION="1.2.2"
+SCRIPT_VERSION="1.2.3"
 CORE_VERSION_DEFAULT="1.14.4"   # 官方仓库取不到最新版时的兜底版本（官方 sing-box 版本号）
 CORE_REPO="SagerNet/sing-box"   # 核心二进制发布仓：官方仓库（脚本本体仍在本仓）
 REPO="lnant/sing-box-auto"
+CLOUDFLARED_VERSION="2026.11.2"  # cloudflared 锁定版本：不跟 latest，下载后按官方 API 摘要验 sha256 才落地执行
+WGCF_VERSION="2.3.1"              # wgcf 锁定版本：同上（它负责生成 WARP 私钥材料，下载即执行、必须验）
 
 if [[ "$ACTION" == "version" ]]; then
   echo "sing-box-coexist v${SCRIPT_VERSION}（全功能版 full，官方 sing-box 核心）"
@@ -64,6 +66,7 @@ ARGO_ENV_FILE="$SB_DIR/argo.env"   # 持久化：Argo 隧道开关与固定隧�
 INPUT_TIMEOUT=60                # 输入类等待秒数：60 秒无输入自动按默认走下一步
 CHOICE_TIMEOUT=20               # 选择类等待秒数：20 秒无选择/回车一律取默认选择
 WARP_ENV_FILE="$SB_DIR/warp.env" # 持久化：WARP 出站模式与 wgcf 一次性注册参数（菜单管理，600 权限）
+FW_RULES_FILE="$SB_DIR/firewall.rules" # 装机实际放行过的防火墙规则记录（每行一个 端口/协议）：换端口回收旧规则、卸载逐条删除都按它
 SNI_REALITY="apple.com"
 SNI_HY2="www.microsoft.com"
 SNI_SELF="www.bing.com"
@@ -185,10 +188,14 @@ _GH_OK=""
 gh_probe() {
   # 两个入口任一通就算可达：个别环境（如某些沙盒）只挡 api.github.com
   # 子域、github.com 本体与 Release 下载反而是通的，只探一个会误报「直连
-  # 不通」吓到用户（2026-11-24 sbx 实测）
-  local code url
+  # 不通」吓到用户（2026-11-24 sbx 实测）。判据是「拿到了 HTTP 响应」
+  # （非 000）：403/451 这类也是 GitHub/代理给的真响应，链路本身是通的，
+  # 后续下载环节自有成败判断，这里只测可达性。第二入口缩短超时：
+  # 第一个入口已耗过一轮，第二个还慢吞吞串行等满最坏要拖 ~24 秒
+  local code url max
   for url in https://api.github.com https://github.com; do
-    code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 12 "$url" 2>/dev/null) || true
+    max=12; [[ "$url" == "https://github.com" ]] && max=6
+    code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time "$max" "$url" 2>/dev/null) || true
     [[ -n "$code" && "$code" != "000" ]] && return 0
   done
   return 1
@@ -201,6 +208,15 @@ ensure_github() {
   if ! curl -6 -fsS --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace >/dev/null 2>&1; then
     echo "[警告] 本机也没有 IPv6 出站，无法自动绕行到 GitHub。" >&2
     echo "[警告] 可手动把核心二进制预置到 $SB_DIR/sing-box 后重跑安装（脚本会跳过下载）。" >&2
+    return 1
+  fi
+  # 门控：本机有 IPv4 出站时，GitHub 不通多半是临时故障/被单独限流等与
+  # 地址族无关的原因——绝不为此把全系统 DNS 换成 NAT64 解析器（双栈机
+  # 上 GitHub 抖一下就触发、换完还永久保留、连带改变全机解析顺序）。
+  # 只有真·无 IPv4 出站（纯 IPv6 或 v4 出站损坏）才走下面的 DNS64 绕行
+  if ! no_v4_egress; then
+    echo "[警告] 本机有 IPv4 出站，GitHub 不通应与地址族无关（临时故障/限流），不修改系统 DNS。" >&2
+    echo "[警告] 请稍后重试安装；若持续不通，可手动把核心二进制预置到 $SB_DIR/sing-box 后重跑（脚本会跳过下载）。" >&2
     return 1
   fi
   local s
@@ -237,7 +253,9 @@ ensure_github() {
 port_in_use() {
   local p="$1"
   if command -v ss >/dev/null 2>&1; then
-    ss -tunlp 2>/dev/null | grep -Eo ':[0-9]+' | grep -qw ":$p" && return 0
+    # 只看本地地址列（第 5 列）：整行抓「冒号+数字」会把对端地址/端口、
+    # IPv6 地址段里的数字也算进来，误报占用、害随机端口白白重抽
+    ss -tunlp 2>/dev/null | awk '{print $5}' | grep -Eo ':[0-9]+$' | grep -qx ":$p" && return 0
     return 1
   fi
   # ss 缺失时回退 /proc/net：本地地址列的端口是十六进制。恒判空闲会让
@@ -303,6 +321,8 @@ restricted_net_env() {
 
 # 无 IPv6 出口检测：无全局 IPv6 地址、且无 IPv6 默认路由才判真。纯结构判断、
 # 不发包探测；命令缺失一律判假（宁可漏报不可误报，与受限检测同一口径）。
+# 已知局限：纯结构判断分不出「有地址有路由但上游已断」、ULA-only 这类
+# 半通状态，误判方向是漏报（不启用自适应、退回默认行为），不做发包探测。
 # 背景（2026-11-19 实测）：这类机器（如部分云厂商的纯 IPv4 实例）没有 IPv6
 # 出口，客户端发来的 IPv6 目标连接必然 network unreachable——手机等客户端
 # 自带 IPv6、常把域名解析成 v6 地址直发过来，失败后未必回落 v4，体感就是
@@ -391,6 +411,17 @@ restricted_net_tail() {
 core_asset() { echo "sing-box-$1-linux-${ARCH}.tar.gz"; }
 core_dirname() { echo "sing-box-$1-linux-${ARCH}"; }
 
+# 取 GitHub Release 资产的官方 sha256 摘要（api.github.com 为每个资产
+# 公布的 digest 字段）：核心、cloudflared、wgcf 三处下载校验共用同一
+# 信任锚。取不到输出空——调用方必须 fail-closed，且把「取不到摘要」
+# 与「校验不通过」分开报，别让排障被带偏
+gh_asset_digest() {
+  local _repo="$1" _tag="$2" _asset="$3"
+  curl -fsSL --retry 2 --max-time 15 "https://api.github.com/repos/${_repo}/releases/tags/${_tag}" 2>/dev/null \
+    | jq -r --arg n "$_asset" '.assets[] | select(.name == $n) | .digest // empty' 2>/dev/null \
+    | sed 's/^sha256://' || true
+}
+
 # 下载指定版本官方核心并验 sha256，装到 $SB_DIR/sing-box；成功返回 0
 # 官方 Release 是 tar.gz 包（内含同名目录与 sing-box 二进制），且不附
 # 校验文件：改用 GitHub API 为每个资产公布的 sha256 摘要（digest）核对，
@@ -402,11 +433,14 @@ download_core() {
   echo "[信息] 下载官方核心 v${ver}（${ARCH}）…"
   curl -fSL --retry 2 --connect-timeout 10 --speed-limit 10240 --speed-time 30 -o "$tmp/$asset" \
     "https://github.com/${CORE_REPO}/releases/download/v${ver}/${asset}" || { rm -rf "$tmp"; return 1; }
-  want=$(curl -fsSL --max-time 15 "https://api.github.com/repos/${CORE_REPO}/releases/tags/v${ver}" 2>/dev/null \
-    | jq -r --arg n "$asset" '.assets[] | select(.name == $n) | .digest // empty' 2>/dev/null \
-    | sed 's/^sha256://') || true
+  want=$(gh_asset_digest "$CORE_REPO" "v${ver}" "$asset")
   got=$(sha256sum "$tmp/$asset" 2>/dev/null | awk '{print $1}')
-  if [[ -z "$want" || "$want" != "$got" ]]; then
+  if [[ -z "$want" ]]; then
+    # 本体能下、摘要取不到是真实存在的一类环境（只挡 api 子域）：单独
+    # 报「无法取得官方摘要」，别和真不匹配混成一句「校验不通过」
+    echo "[错误] 无法取得核心 v${ver} 的官方 sha256 摘要（api.github.com 不可达或该资产无摘要），已放弃（未验明前绝不使用）"; rm -rf "$tmp"; return 1
+  fi
+  if [[ "$want" != "$got" ]]; then
     echo "[错误] 核心 sha256 校验不通过，已放弃"; rm -rf "$tmp"; return 1
   fi
   tar -xzf "$tmp/$asset" -C "$tmp" || { rm -rf "$tmp"; return 1; }
@@ -489,12 +523,60 @@ do_update_core() {
 # 记录由装机人自己去面板加，脚本只负责把要加的记录打出来、再验解析
 # 对不对。不要域名（或非交互安装）就用 sslip.io 临时域名 + 自签证书。
 
+# 域名格式校验（与手动域名流程的输入校验同口径）：小写完整子域名，
+# 至少带一个点。env 存回的域名复用前也要过这一关
+domain_format_ok() {
+  [[ "${1:-}" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]
+}
+
 # TLS_DOMAIN 是不是用户自己的域名（不是临时 sslip、不是兜底伪装名）
 is_user_domain() {
   [[ -n "${TLS_DOMAIN:-}" ]] || return 1
   [[ "$TLS_DOMAIN" != "$SNI_SELF" ]] || return 1
   [[ "$TLS_DOMAIN" != *.sslip.io ]] || return 1
   return 0
+}
+
+# IPv6 地址展开成逐段补零的标准形（小写、每段 4 位）：同一地址的压缩/
+# 展开/带前导零等不同写法经此归一后可直接文本比对。非法输入尽力而为
+# （调用方比对不上自然判失败，不在这里判格式）
+ipv6_expand() {
+  local _ip="${1#[}"; _ip="${_ip%]}"
+  _ip=$(printf '%s' "$_ip" | tr 'A-F' 'a-f')
+  local _head="" _tail="" _g _out="" _i
+  local -a _hg=() _tg=() _all=()
+  if [[ "$_ip" == *"::"* ]]; then
+    _head="${_ip%%::*}"; _tail="${_ip##*::}"
+    [[ -n "$_head" ]] && IFS=':' read -ra _hg <<< "$_head"
+    [[ -n "$_tail" ]] && IFS=':' read -ra _tg <<< "$_tail"
+    _all=("${_hg[@]}")
+    for (( _i=0; _i<8-${#_hg[@]}-${#_tg[@]}; _i++ )); do _all+=(0); done
+    _all+=("${_tg[@]}")
+  else
+    IFS=':' read -ra _all <<< "$_ip"
+  fi
+  for _g in "${_all[@]}"; do
+    _g=$(printf '%04x' "0x${_g:-0}" 2>/dev/null || echo 0000)
+    _out="${_out:+$_out:}$_g"
+  done
+  printf '%s' "$_out"
+}
+
+# $1=DoH 回答的地址列表（每行一个） $2=期望地址：列表里有期望地址才
+# 返回 0。IPv6 两边先展开归一再比（写法不同不许误判失败）；IPv4 只做
+# 大小写归一后全等比对（本无歧义）
+dns_answer_has() {
+  local _got="$1" _want="$2" _line
+  if [[ "$_want" == *:* ]]; then
+    local _wn
+    _wn=$(ipv6_expand "$_want")
+    while IFS= read -r _line; do
+      [[ -n "$_line" && "$_line" == *:* ]] || continue
+      [[ "$(ipv6_expand "$_line")" == "$_wn" ]] && return 0
+    done <<< "$_got"
+    return 1
+  fi
+  printf '%s\n' "$_got" | tr 'A-F' 'a-f' | grep -Fxq "$(printf '%s' "$_want" | tr 'A-F' 'a-f')"
 }
 
 # 验解析：灰云下查 $1 的实际解析（走 Cloudflare 的公共 DoH 只读查询，
@@ -507,14 +589,13 @@ is_user_domain() {
 verify_domain_dns() {
   local _fqdn="$1" _rtype="$2" _want="$3"
   local _tries="${DNS_VERIFY_TRIES:-12}" _sleep="${DNS_VERIFY_SLEEP:-5}"
-  local _i _resp _got _want_lc _got_disp
-  _want_lc=$(printf '%s' "$_want" | tr 'A-F' 'a-f')
+  local _i _resp _got _got_disp
   echo "[信息] 正在验证 $_fqdn 的解析（最长约 1 分钟）…"
   for _i in $(seq 1 "$_tries"); do
     _resp=$(curl -fsSL --max-time 10 "https://cloudflare-dns.com/dns-query?name=$_fqdn&type=$_rtype" \
       -H 'accept: application/dns-json' 2>/dev/null || true)
     _got=$(printf '%s' "$_resp" | jq -r '.Answer[]?.data // empty' 2>/dev/null || true)
-    if printf '%s\n' "$_got" | tr 'A-F' 'a-f' | grep -Fxq "$_want_lc"; then
+    if dns_answer_has "$_got" "$_want"; then
       echo "[信息] 解析验证通过：$_fqdn → $_want"
       return 0
     fi
@@ -527,6 +608,18 @@ verify_domain_dns() {
     echo "[信息] 实际查到 $_fqdn 的解析：（没有任何记录）"
   fi
   return 1
+}
+
+# 手动域名流程打印应加记录：主地址族必打；双栈机器另一族也有本机
+# 地址时一并打出来（$4/$5），两条都加上域名即双栈可达。验证仍以主族
+# 为准，副族只在主族验通后顺手验一次、只报结果不拦流程
+print_record_blocks() {
+  print_record_block "$1" "$2" "$3"
+  if [[ -n "${4:-}" && -n "${5:-}" ]]; then
+    echo
+    echo "（双栈机器）再补加一条同名的 ${4} 记录，域名在另一个网络也能直达本机："
+    print_record_block "$1" "$4" "$5"
+  fi
 }
 
 # 把要加的解析记录原样打出来（手动域名流程专用）：$1=子域名 $2=类型 $3=本机 IP
@@ -567,6 +660,14 @@ prompt_user_domain() {
   else
     return 1
   fi
+  # 双栈机器：另一族的本机地址也探一下（两条记录一起打、主族验通后
+  # 副族顺手验一次只报结果）
+  local _ip_alt="" _rtype_alt=""
+  if [[ "$_rtype" == "A" ]]; then
+    _ip_alt="$(_get_ip6)"; [[ -n "$_ip_alt" ]] && _rtype_alt="AAAA"
+  else
+    _ip_alt="$(_get_ip4)"; [[ -n "$_ip_alt" ]] && _rtype_alt="A"
+  fi
   local _timeout="${DOMAIN_PROMPT_TIMEOUT:-20}"
   local _errors=0 _attempted=0 _fqdn="" _ans="" _rc=0 _fmt_errors=0
   echo "[信息] 域名链（VLESS+WS+TLS）默认用临时域名 + 自签证书；有自己的域名也可以用："
@@ -590,7 +691,7 @@ prompt_user_domain() {
         _errors=$((_errors+1))
         echo "[错误] 未解析正确域名：${_timeout} 秒没有输入，也算一次（已错 ${_errors}/3 次）。"
         echo "提醒：不要开黄云——开了黄云，解析到的就是 Cloudflare 的地址，和本机 IP 对不上，验证过不了；保持灰云即可，装完后照结尾提示去面板打开。"
-        print_record_block "$_fqdn" "$_rtype" "$_bare"
+        print_record_blocks "$_fqdn" "$_rtype" "$_bare" "$_rtype_alt" "$_ip_alt"
         if (( _errors >= 3 )); then
           DOMAIN_GAVE_UP=1
           return 1
@@ -605,13 +706,20 @@ prompt_user_domain() {
           PROMPT_DOMAIN_SET=1
           DOMAIN_ORANGE_NOTE="备注：域名 $_fqdn 这条记录现在是灰云（仅解析）。装完了，你可以去面板把它的黄云（橙色云代理）打开；注意 SSL 模式选「完全」，不要选「完全（严格）」——源站是自签证书，严格模式会报错。链接不用换。"
           echo "[信息] TLS 域名已定：$TLS_DOMAIN（自签证书，SAN 带该域名）"
+          if [[ -n "$_rtype_alt" ]]; then
+            if DNS_VERIFY_TRIES=3 DNS_VERIFY_SLEEP=3 verify_domain_dns "$_fqdn" "$_rtype_alt" "$_ip_alt"; then
+              echo "[信息] 另一条 ${_rtype_alt} 记录也验通了，域名双栈可达"
+            else
+              echo "[提示] ${_rtype_alt} 记录暂时没验到（没加或还没生效）：不影响使用，补加/生效后即双栈可达"
+            fi
+          fi
           return 0
         fi
         _errors=$((_errors+1))
         echo "[错误] $_fqdn 未解析正确域名：复查了一遍仍没通过（已错 ${_errors}/3 次）。"
         echo "提醒：不要开黄云——开了黄云，解析到的就是 Cloudflare 的地址，和本机 IP 对不上，验证过不了；保持灰云即可，装完后照结尾提示去面板打开。"
         echo "其他可能原因：记录内容填错了（要填本机 IP $_bare）、或解析还没生效（刚加的记录）。"
-        print_record_block "$_fqdn" "$_rtype" "$_bare"
+        print_record_blocks "$_fqdn" "$_rtype" "$_bare" "$_rtype_alt" "$_ip_alt"
         if (( _errors >= 3 )); then
           DOMAIN_GAVE_UP=1
           return 1
@@ -619,7 +727,7 @@ prompt_user_domain() {
         continue
       fi
     fi
-    if ! [[ "$_ans" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
+    if ! domain_format_ok "$_ans"; then
       _fmt_errors=$((_fmt_errors+1))
       if (( _fmt_errors >= 10 )); then
         echo "[警告] 域名格式连续输错 10 次，这次先不定域名了（装完可在菜单「改域名」里再设）"
@@ -631,7 +739,7 @@ prompt_user_domain() {
     fi
     _fqdn="$_ans"
     _attempted=1
-    print_record_block "$_fqdn" "$_rtype" "$_bare"
+    print_record_blocks "$_fqdn" "$_rtype" "$_bare" "$_rtype_alt" "$_ip_alt"
     echo "[信息] 现在开始验解析（约 1 分钟）：还没去面板加记录的，现在去加还来得及。"
     if verify_domain_dns "$_fqdn" "$_rtype" "$_bare"; then
       TLS_DOMAIN="$_fqdn"
@@ -639,13 +747,20 @@ prompt_user_domain() {
       PROMPT_DOMAIN_SET=1
       DOMAIN_ORANGE_NOTE="备注：域名 $_fqdn 这条记录现在是灰云（仅解析）。装完了，你可以去面板把它的黄云（橙色云代理）打开；注意 SSL 模式选「完全」，不要选「完全（严格）」——源站是自签证书，严格模式会报错。链接不用换。"
       echo "[信息] TLS 域名已定：$TLS_DOMAIN（自签证书，SAN 带该域名）"
+      if [[ -n "$_rtype_alt" ]]; then
+        if DNS_VERIFY_TRIES=3 DNS_VERIFY_SLEEP=3 verify_domain_dns "$_fqdn" "$_rtype_alt" "$_ip_alt"; then
+          echo "[信息] 另一条 ${_rtype_alt} 记录也验通了，域名双栈可达"
+        else
+          echo "[提示] ${_rtype_alt} 记录暂时没验到（没加或还没生效）：不影响使用，补加/生效后即双栈可达"
+        fi
+      fi
       return 0
     fi
     _errors=$((_errors+1))
     echo "[错误] $_fqdn 未解析正确域名：解析到的地址里没有本机地址 $_bare（已错 ${_errors}/3 次）。"
     echo "提醒：不要开黄云——开了黄云，解析到的就是 Cloudflare 的地址，和本机 IP 对不上，验证过不了；保持灰云即可，装完后照结尾提示去面板打开。"
     echo "其他可能原因：记录内容填错了（要填本机 IP $_bare）、或解析还没生效（刚加的记录）。"
-    print_record_block "$_fqdn" "$_rtype" "$_bare"
+    print_record_blocks "$_fqdn" "$_rtype" "$_bare" "$_rtype_alt" "$_ip_alt"
     if (( _errors >= 3 )); then
       DOMAIN_GAVE_UP=1
       return 1
@@ -691,7 +806,7 @@ do_change_domain() {
   ensure_vtls_cert 1
   save_env
   apply_write_config || return 1
-  restart_service
+  restart_service || true
   acme_verify_or_fallback || true
   state_clear_backup
   print_links
@@ -710,7 +825,7 @@ do_update_cert() {
     ensure_vtls_cert 1
     if [[ "${TLS_CERT_MODE:-self}" == "acme" ]]; then
       apply_write_config || return 1
-      restart_service
+      restart_service || true
       if acme_verify_or_fallback; then
         state_clear_backup
         print_links
@@ -723,7 +838,7 @@ do_update_cert() {
   rm -f "$SB_DIR/cert.pem" "$SB_DIR/private.key" "$SB_DIR/hy2-cert.pem" "$SB_DIR/hy2-key.pem"
   gen_hy2_cert; gen_certs
   apply_write_config || return 1
-  restart_service
+  restart_service || true
   state_clear_backup
   if is_user_domain; then
     echo "[完成] 自签证书已更新（真证书这次没签成，放行 80/443 后再来这里重试即可）"
@@ -747,9 +862,21 @@ ip_format_ok() {
   if [[ "$_ip" == *:* ]]; then
     [[ "$_ip" =~ ^[0-9a-fA-F:]+$ ]] || return 1
     [[ "$_ip" != *":::"* ]] || return 1
-    # 至多一个 ::（压缩段出现两次格式非法）
-    local _rest="${_ip#*::}"
-    [[ "$_ip" != *"::"* || "$_rest" != *"::"* ]] || return 1
+    # 每段 1–4 位十六进制（12345:: 这种单段 5 位是坏值，此前能混过去、
+    # 到写证书 SAN 时才被 openssl 拒）；至多一个 ::；带 :: 时两侧段数
+    # 合计 ≤7，不带 :: 必须正好 8 段（1:2:3 这种残缺形不算地址）
+    local _h _t _seg _n=0
+    if [[ "$_ip" == *"::"* ]]; then
+      _h="${_ip%%::*}"; _t="${_ip##*::}"
+      [[ "$_t" != *"::"* ]] || return 1
+      for _seg in ${_h//:/ } ${_t//:/ }; do
+        [[ "$_seg" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+        _n=$((_n+1))
+      done
+      (( _n <= 7 )) || return 1
+      return 0
+    fi
+    [[ "$_ip" =~ ^[0-9a-fA-F]{1,4}(:[0-9a-fA-F]{1,4}){7}$ ]] || return 1
     return 0
   fi
   return 1
@@ -758,15 +885,17 @@ ip_format_ok() {
 ip_is_public() {
   local _ip="$1"
   if [[ "$_ip" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-    local _a="${BASH_REMATCH[1]}" _b="${BASH_REMATCH[2]}"
+    # 先归一成数字再比段：字符串比段会被前导零绕过（010.0.0.1 不匹配
+    # 字面 "10" 就被判成公网），与 ip_format_ok 的 10# 口径也要一致
+    local _a=$((10#${BASH_REMATCH[1]})) _b=$((10#${BASH_REMATCH[2]}))
     case "$_a" in
       0|10|127) return 1 ;;                                  # 本网/私网/回环
-      172) (( 10#$_b >= 16 && 10#$_b <= 31 )) && return 1 ;; # 172.16/12 私网
-      192) [[ "$_b" == "168" ]] && return 1 ;;               # 192.168/16 私网
-      169) [[ "$_b" == "254" ]] && return 1 ;;               # 链路本地
-      100) (( 10#$_b >= 64 && 10#$_b <= 127 )) && return 0 ;; # CGNAT：断不准，手填即确认
+      172) (( _b >= 16 && _b <= 31 )) && return 1 ;;         # 172.16/12 私网
+      192) (( _b == 168 )) && return 1 ;;                    # 192.168/16 私网
+      169) (( _b == 254 )) && return 1 ;;                    # 链路本地
+      100) (( _b >= 64 && _b <= 127 )) && return 0 ;;        # CGNAT：断不准，手填即确认
     esac
-    (( 10#$_a >= 224 )) && return 1                          # 组播/保留
+    (( _a >= 224 )) && return 1                              # 组播/保留
     return 0
   fi
   # IPv6：回环 ::1、链路本地 fe80::/10、ULA fc00::/7 判死
@@ -828,8 +957,18 @@ maybe_prompt_public_ip() {
 # 冒号换横杠，两种写法均可解析出对应记录），走自签直连。
 ensure_tls_domain() {
   if [[ -n "${TLS_DOMAIN:-}" ]]; then
-    TLS_DOMAIN_AUTO="${TLS_DOMAIN_AUTO:-0}"
-    return 0
+    # env 存回的域名先复检再沿用：手改 env 把带逗号/空格的值塞进来时，
+    # 它会原样拼进证书 SAN 被 openssl 拒、或拼出怪链接——格式不对就
+    # 当没存过处理（警告一句，走下面的临时域名流程）
+    local _dom_lc
+    _dom_lc=$(printf '%s' "$TLS_DOMAIN" | tr 'A-Z' 'a-z')
+    if domain_format_ok "$_dom_lc"; then
+      TLS_DOMAIN="$_dom_lc"
+      TLS_DOMAIN_AUTO="${TLS_DOMAIN_AUTO:-0}"
+      return 0
+    fi
+    echo "[警告] 配置里存着的域名「$TLS_DOMAIN」格式不对，已忽略（不会用它签证书或拼链接）"
+    TLS_DOMAIN=""
   fi
   maybe_prompt_manual_domain
   if [[ -n "${TLS_DOMAIN:-}" ]]; then
@@ -854,6 +993,19 @@ ensure_tls_domain() {
   fi
 }
 
+# 本机网卡上的全部 global 地址（空格分隔，不含探测到的公网 IP）。
+# get_ip 拿它做交叉验证（探测值是不是真长在本机网卡上），故独立成
+# 函数、不许反过来调用 get_ip（防递归）
+nic_ip_set() {
+  local _set="" _a
+  if command -v ip >/dev/null 2>&1; then
+    for _a in $(ip -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1); do
+      [[ " $_set " == *" $_a "* ]] || _set="$_set $_a"
+    done
+  fi
+  printf '%s' "${_set# }"
+}
+
 # 本机全部可达地址（前后带空格、空格分隔，一次运行内缓存）：公网查询到的
 # IP（v4 或 v6）+ 网卡上的全部 global 地址。证书 SAN 收集本机 IP 时用。
 _LOCAL_IP_SET=""
@@ -862,11 +1014,9 @@ local_ip_set() {
   local _set="" _ip _a
   _ip=$(get_ip | tr -d '[]')
   [[ -n "$_ip" ]] && _set="$_ip"
-  if command -v ip >/dev/null 2>&1; then
-    for _a in $(ip -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1); do
-      [[ " $_set " == *" $_a "* ]] || _set="$_set $_a"
-    done
-  fi
+  for _a in $(nic_ip_set); do
+    [[ " $_set " == *" $_a "* ]] || _set="$_set $_a"
+  done
   _LOCAL_IP_SET=" $_set "
   printf '%s' "$_LOCAL_IP_SET"
 }
@@ -891,8 +1041,9 @@ pick_vtls_port() {
 # 落盘身份/端口/域名状态（600 权限）。PORT_VLESS 是旧版七合一对 Reality
 # 端口的键名，同值双写一份：万一回退到旧版脚本，旧版能原样读回不漂移
 save_env() {
-  # 原子落盘：先写临时文件（先定权限）再改名，中断不会截断 auto.env 丢身份
-  local _tmp="$ENV_FILE.tmp"
+  # 原子落盘：先写临时文件（先定权限）再改名，中断不会截断 auto.env 丢身份。
+  # 临时名带 PID：固定名在两进程并发（装机与菜单同开等）时会互相覆盖
+  local _tmp="$ENV_FILE.tmp.$$"
   cat > "$_tmp" <<EOF
 UUID="$UUID"
 PRIVKEY="$PRIVKEY"
@@ -1002,10 +1153,27 @@ fill_missing_identity() {
     NAIVE_USER=$(openssl rand -hex 6)
     _filled=1
   fi
-  # 端口：已有但非数字的坏值同样按缺失处理，避免写进配置才炸
-  local used=" "
+  # 端口：已有值先过校验再沿用——必须是数字、1–65535、九个端口彼此不
+  # 重复，且没被别的进程占着（被本机现有 sb.json 的入站占着的是自家
+  # 服务在跑、属正常沿用，不算冲突）。任一不过（0/70000 这类坏值、
+  # 与系统服务撞号、两协议共用一口）一律当缺失处理、下面重抽，不让
+  # 它原样进配置直到 sing-box check/启动才炸
+  local used=" " _own=" " _op
+  if [[ -f "$SB_DIR/sb.json" ]]; then
+    for _op in $(jq -r '.inbounds[]?.listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true); do
+      [[ "$_op" =~ ^[0-9]+$ ]] && _own+="$_op "
+    done
+  fi
   for _pv in PORT_REALITY PORT_VMESS PORT_HY2 PORT_TUIC PORT_ANYTLS PORT_SS PORT_TROJAN PORT_NAIVE PORT_VTLS; do
-    if [[ "${!_pv:-}" =~ ^[0-9]+$ ]]; then used+=" ${!_pv} "; fi
+    _p="${!_pv:-}"
+    if [[ "$_p" =~ ^[0-9]+$ ]] && (( 10#$_p >= 1 && 10#$_p <= 65535 )) \
+       && [[ "$used" != *" $_p "* ]] \
+       && { [[ "$_own" == *" $_p "* ]] || ! port_in_use "$_p"; }; then
+      used+=" $_p "
+    else
+      [[ -n "$_p" ]] && _filled=1
+      printf -v "$_pv" '%s' ""
+    fi
   done
   for _pv in PORT_REALITY PORT_VMESS PORT_HY2 PORT_TUIC PORT_ANYTLS PORT_SS PORT_TROJAN PORT_NAIVE; do
     if ! [[ "${!_pv:-}" =~ ^[0-9]+$ ]]; then
@@ -1028,6 +1196,10 @@ fill_missing_identity() {
 # 从已有 sb.json 导入身份与端口（env 丢失时的兜底）：按 type 定位入站
 # （旧版七合一与本版的入站集合不同，按下标取会串位）。Reality 公钥无法
 # 从私钥在 shell 里推导，旧版会把公钥存 $SB_DIR/public.key，缺它不用。
+# 九个入站的端口与凭据全部读回——包括 SS/Trojan/Naive 的密码与端口、
+# HY2/TUIC/AnyTLS 的真实密码（旧版才是 UUID、本版是随机值，一律读
+# 现存配置、绝不假定）。读不到的协议记进 IMPORT_MISSING，由调用方在
+# 完成提示里明说哪些链接是新生成的，不许笼统宣称「保持不变」
 import_identity_from_config() {
   local _sel='[.inbounds[] | select(.type=="vless" and (.tls.reality.enabled==true))][0]'
   local _uuid _priv _sid _pub=""
@@ -1044,9 +1216,33 @@ import_identity_from_config() {
   PORT_HY2=$(jq -r '[.inbounds[] | select(.type=="hysteria2")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
   PORT_TUIC=$(jq -r '[.inbounds[] | select(.type=="tuic")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
   PORT_ANYTLS=$(jq -r '[.inbounds[] | select(.type=="anytls")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  PORT_SS=$(jq -r '[.inbounds[] | select(.type=="shadowsocks")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  PORT_TROJAN=$(jq -r '[.inbounds[] | select(.type=="trojan")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  PORT_NAIVE=$(jq -r '[.inbounds[] | select(.type=="naive")][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
   PORT_VTLS=$(jq -r '[.inbounds[] | select(.type=="vless" and (.transport.type=="ws"))][0].listen_port // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
-  # 旧配置里这三家的密码就是 UUID（旧版生成方式），按原值带上
-  HY2_PASS="$UUID"; TUIC_PASS="$UUID"; ANYTLS_PASS="$UUID"
+  HY2_PASS=$(jq -r '[.inbounds[] | select(.type=="hysteria2")][0].users[0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  TUIC_PASS=$(jq -r '[.inbounds[] | select(.type=="tuic")][0].users[0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  ANYTLS_PASS=$(jq -r '[.inbounds[] | select(.type=="anytls")][0].users[0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  SS_KEY=$(jq -r '[.inbounds[] | select(.type=="shadowsocks")][0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  TROJAN_PASS=$(jq -r '[.inbounds[] | select(.type=="trojan")][0].users[0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  NAIVE_USER=$(jq -r '[.inbounds[] | select(.type=="naive")][0].users[0].username // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  NAIVE_PASS=$(jq -r '[.inbounds[] | select(.type=="naive")][0].users[0].password // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  # 域名链的域名也读回（sslip 临时域名不读：它由本机 IP 重新生成、结果一致）
+  local _dom
+  _dom=$(jq -r '[.inbounds[] | select(.type=="vless" and (.transport.type=="ws"))][0].tls.server_name // empty' "$SB_DIR/sb.json" 2>/dev/null || true)
+  if [[ -n "$_dom" && "$_dom" != "$SNI_SELF" && "$_dom" != *.sslip.io ]] && domain_format_ok "$_dom"; then
+    TLS_DOMAIN="$_dom"; TLS_DOMAIN_AUTO=0
+  fi
+  # 缺失登记：端口或凭据任一读不到，这条链接就会变，先记下来
+  IMPORT_MISSING=""
+  [[ -n "$PORT_VMESS" ]] || IMPORT_MISSING="$IMPORT_MISSING VMess"
+  [[ -n "$PORT_HY2" && -n "$HY2_PASS" ]] || IMPORT_MISSING="$IMPORT_MISSING Hysteria2"
+  [[ -n "$PORT_TUIC" && -n "$TUIC_PASS" ]] || IMPORT_MISSING="$IMPORT_MISSING TUIC"
+  [[ -n "$PORT_ANYTLS" && -n "$ANYTLS_PASS" ]] || IMPORT_MISSING="$IMPORT_MISSING AnyTLS"
+  [[ -n "$PORT_SS" && -n "$SS_KEY" ]] || IMPORT_MISSING="$IMPORT_MISSING Shadowsocks"
+  [[ -n "$PORT_TROJAN" && -n "$TROJAN_PASS" ]] || IMPORT_MISSING="$IMPORT_MISSING Trojan"
+  [[ -n "$PORT_NAIVE" && -n "$NAIVE_USER" && -n "$NAIVE_PASS" ]] || IMPORT_MISSING="$IMPORT_MISSING Naive"
+  [[ -n "$PORT_VTLS" ]] || IMPORT_MISSING="$IMPORT_MISSING VLESS-WS-TLS"
   return 0
 }
 
@@ -1078,7 +1274,11 @@ load_or_gen_identity() {
     echo "[警告] 已有配置不完整，将尝试从现有配置导入或重新生成身份信息"
   fi
   if [[ -f "$SB_DIR/sb.json" ]] && import_identity_from_config; then
-    echo "[信息] 已从现有 sing-box 配置导入身份与端口，客户端链接保持不变"
+    if [[ -z "${IMPORT_MISSING:-}" ]]; then
+      echo "[信息] 已从现有 sing-box 配置导入身份与端口，客户端链接保持不变"
+    else
+      echo "[信息] 已从现有 sing-box 配置导入身份与端口；以下协议在旧配置里读不到凭据/端口、已重新生成，对应链接是新的（其余链接保持不变）：$IMPORT_MISSING"
+    fi
     fill_missing_identity 1
     maybe_prompt_public_ip
     ensure_tls_domain
@@ -1109,8 +1309,10 @@ gen_certs() {
     return 0
   fi
   # SAN 带上自签伪装域名；有 TLS 域名时一并带上，域名链用同一张证书
+  # （进 SAN 前再过一遍格式校验：env 存回的值在 ensure_tls_domain 已复
+  # 检，这里是第二道关，防其他入口带着坏值进来被 openssl 当场拒）
   local _san="DNS:$SNI_SELF"
-  if [[ -n "${TLS_DOMAIN:-}" && "$TLS_DOMAIN" != "$SNI_SELF" ]]; then
+  if [[ -n "${TLS_DOMAIN:-}" && "$TLS_DOMAIN" != "$SNI_SELF" ]] && domain_format_ok "$TLS_DOMAIN"; then
     _san="DNS:$SNI_SELF,DNS:$TLS_DOMAIN"
   fi
   # 再带上本机公网 IP（IP SAN）：纯 IP 型机器（无域名）按 IP 直连时，
@@ -1122,7 +1324,12 @@ gen_certs() {
     fi
   done
   echo "[信息] 生成自签证书（CN=$SNI_SELF，SAN=$_san）…"
-  openssl ecparam -genkey -name prime256v1 -out "$SB_DIR/private.key" 2>/dev/null
+  # 每一步都判成败：私钥生成失败、req 两种方式都失败、或产物为空/
+  # 不可解析，任一情况都当场报错中止——只验「文件存在」会让空/残缺
+  # 的证书混过去，到服务启动或客户端校验时才暴露、离根因很远
+  openssl ecparam -genkey -name prime256v1 -out "$SB_DIR/private.key" 2>/dev/null \
+    || { echo "[错误] 证书私钥生成失败（openssl ecparam）"; exit 1; }
+  [[ -s "$SB_DIR/private.key" ]] || { echo "[错误] 证书私钥生成失败（产物为空）"; exit 1; }
   # 必须带 SAN：现代 TLS 会拒绝只有 CN 的证书
   # （x509: certificate relies on legacy Common Name field）
   if ! openssl req -new -x509 -days 36500 -key "$SB_DIR/private.key" \
@@ -1141,11 +1348,15 @@ CN = $SNI_SELF
 [ext]
 subjectAltName = $_san
 EOF
-    openssl req -new -x509 -days 36500 -key "$SB_DIR/private.key" \
-      -out "$SB_DIR/cert.pem" -config "$_cnf" 2>/dev/null
+    if ! openssl req -new -x509 -days 36500 -key "$SB_DIR/private.key" \
+        -out "$SB_DIR/cert.pem" -config "$_cnf" 2>/dev/null; then
+      rm -f "$_cnf"
+      echo "[错误] 证书生成失败（openssl req 两种方式均失败）"; exit 1
+    fi
     rm -f "$_cnf"
   fi
-  [[ -f "$SB_DIR/cert.pem" ]] || { echo "[错误] 证书生成失败"; exit 1; }
+  [[ -s "$SB_DIR/cert.pem" && -s "$SB_DIR/private.key" ]] || { echo "[错误] 证书生成失败（产物缺失或为空）"; exit 1; }
+  openssl x509 -noout -in "$SB_DIR/cert.pem" >/dev/null 2>&1 || { echo "[错误] 生成的证书不可解析，已中止"; exit 1; }
   echo "[信息] 自签证书生成成功"
 }
 
@@ -1190,23 +1401,16 @@ acme_challenge_plan() {
   printf '%s' "${_plan# }"
 }
 
-# 给 HTTP-01 在本地防火墙开 80/tcp（与 open_firewall 同三套机制）。
-# 规则留着不撤：核心续期时还要在 80 应答，撤了续期必挂。
+# 给 HTTP-01 在本地防火墙开 80/tcp（走第 8 节的防火墙助手，三家口径
+# 与 open_firewall 一致），并记进防火墙记录：它是粘性规则——
+# open_firewall 不回收它（核心续期时还要在 80 应答，撤了续期必挂），
+# 卸载时随记录一并删
 acme_open_port80() {
-  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-    firewall-cmd --permanent --add-port="80/tcp" >/dev/null 2>&1 || true
-    firewall-cmd --reload >/dev/null 2>&1 || true
-  fi
-  if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    ufw allow "80/tcp" >/dev/null 2>&1 || true
-  fi
-  if command -v iptables >/dev/null 2>&1; then
-    iptables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null \
-      || iptables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
-  fi
-  if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -C INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null \
-      || ip6tables -I INPUT 1 -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+  fw_apply_one allow 80 tcp
+  fw_reload_persist
+  if ! fw_recorded_pairs | grep -qx '80/tcp'; then
+    { fw_recorded_pairs; printf '%s\n' '80/tcp'; } | sort -u > "$FW_RULES_FILE.tmp.$$" \
+      && mv -f "$FW_RULES_FILE.tmp.$$" "$FW_RULES_FILE"
   fi
 }
 
@@ -1253,39 +1457,50 @@ ensure_vtls_cert() {
 }
 
 # VTLS 当前呈现的证书是不是公网受信任的（链校验 + 域名匹配都过）。
-# staging 证书与自签都过不了系统信任校验，天然被挡下。
+# staging 证书与自签都过不了系统信任校验，天然被挡下。回环先走
+# 127.0.0.1、连不上再试 [::1]：bindv6only=1 或核心只绑 v6 的机器上
+# 只验 v4 回环会假阴性、触发不必要的自签回落
 vtls_cert_trusted() {
-  local _out
-  _out=$(echo | openssl s_client -connect "127.0.0.1:${PORT_VTLS}" -servername "$TLS_DOMAIN" \
-    -verify_hostname "$TLS_DOMAIN" 2>/dev/null || true)
-  if [[ -z "$_out" ]]; then
-    # 老版 openssl 的 s_client 没有 -verify_hostname：退回只验链
-    _out=$(echo | openssl s_client -connect "127.0.0.1:${PORT_VTLS}" -servername "$TLS_DOMAIN" 2>/dev/null || true)
-  fi
-  printf '%s' "$_out" | grep -q "Verify return code: 0"
+  local _host _out
+  for _host in "127.0.0.1" "[::1]"; do
+    _out=$(echo | openssl s_client -connect "${_host}:${PORT_VTLS}" -servername "$TLS_DOMAIN" \
+      -verify_hostname "$TLS_DOMAIN" 2>/dev/null || true)
+    if [[ -z "$_out" ]]; then
+      # 老版 openssl 的 s_client 没有 -verify_hostname：退回只验链
+      _out=$(echo | openssl s_client -connect "${_host}:${PORT_VTLS}" -servername "$TLS_DOMAIN" 2>/dev/null || true)
+    fi
+    printf '%s' "$_out" | grep -q "Verify return code: 0" && return 0
+  done
+  return 1
 }
 
 # 以真实客户端姿势验域名链：不跳过证书校验地做一次 WS 握手（curl
 # 会带 ALPN 并验信任链），101 才算真能用。只验 s_client 的信任链会
 # 假通过——ALPN 协商坏了时 s_client 照样过、真实客户端全灭（实测）。
+# 回环同样 v4 优先、失败再试 v6（理由同 vtls_cert_trusted）
 vtls_real_handshake() {
-  local _code
-  _code=$(curl -s --max-time 8 --resolve "${TLS_DOMAIN}:${PORT_VTLS}:127.0.0.1" \
-    "https://${TLS_DOMAIN}:${PORT_VTLS}/${UUID}-vt" \
-    -H "Connection: Upgrade" -H "Upgrade: websocket" \
-    -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==" \
-    -o /dev/null -w '%{http_code}' 2>/dev/null || true)
-  [[ "$_code" == "101" ]]
+  local _host _code
+  for _host in "127.0.0.1" "[::1]"; do
+    _code=$(curl -s --max-time 8 --resolve "${TLS_DOMAIN}:${PORT_VTLS}:${_host}" \
+      "https://${TLS_DOMAIN}:${PORT_VTLS}/${UUID}-vt" \
+      -H "Connection: Upgrade" -H "Upgrade: websocket" \
+      -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: x3JJHMbDL1EzLkh9GBhXDw==" \
+      -o /dev/null -w '%{http_code}' 2>/dev/null || true)
+    [[ "$_code" == "101" ]] && return 0
+  done
+  return 1
 }
 
 # 服务起来后的把关（acme 意向时调用）：每 5 秒验一次（呈现证书受
-# 信任 + 真实 WS 握手能通），约 75 秒没等到就换下一种验证方式重
-# 写配置重启再验；全不行回落自签（重写配置 + 重启 + 提示菜单「更
-# 新证书」可重试）。成功与回落都会 save_env 落定模式。返回 0=真
-# 证书生效，1=已回落自签。
+# 信任 + 真实 WS 握手能通），最长约 3 分钟没等到就换下一种验证方式
+# 重写配置重启再验（与 ensure_vtls_cert「签发最长约 3 分钟」的文案
+# 对齐：Let's Encrypt 多点验证优先走 AAAA 时更慢，等太短会在签发
+# 完成前误判失败）；全不行回落自签（重写配置 + 重启 + 提示菜单
+# 「更新证书」可重试）。成功与回落都会 save_env 落定模式。返回 0=
+# 真证书生效，1=已回落自签。
 acme_verify_or_fallback() {
   [[ "${TLS_CERT_MODE:-self}" == "acme" ]] || return 0
-  local _tries="${ACME_VERIFY_TRIES:-15}" _i _rest
+  local _tries="${ACME_VERIFY_TRIES:-36}" _i _rest
   while true; do
     for _i in $(seq 1 "$_tries"); do
       if vtls_cert_trusted && vtls_real_handshake; then
@@ -1300,9 +1515,14 @@ acme_verify_or_fallback() {
     if [[ -n "$_rest" && "$_rest" != "$ACME_CHALLENGES" ]]; then
       ACME_CHALLENGES="$_rest"
       TLS_ACME_CHALLENGE="${_rest%% *}"
-      echo "[警告] 真证书还没签下来，换 $TLS_ACME_CHALLENGE 方式再试一轮（最长约 1 分钟）…"
+      echo "[警告] 真证书还没签下来，换 $TLS_ACME_CHALLENGE 方式再试一轮（最长约 3 分钟）…"
       [[ "$TLS_ACME_CHALLENGE" == "http-01" ]] && acme_open_port80
-      write_config
+      # write_config 校验失败是 exit 退出：放子进程里挡住，失败就放弃
+      # 换方式、直接走下面的回落自签（磁盘上仍是上一份可用配置）
+      if ! ( write_config ); then
+        echo "[错误] 换验证方式时新配置校验失败，放弃换方式，直接回落自签"
+        break
+      fi
       restart_service
       continue
     fi
@@ -1313,8 +1533,15 @@ acme_verify_or_fallback() {
   TLS_ACME_CHALLENGE=""
   ACME_CHALLENGES=""
   DOMAIN_ORANGE_NOTE="备注：域名 $TLS_DOMAIN 这条记录现在是灰云（仅解析）。装完了，你可以去面板把它的黄云（橙色云代理）打开；注意 SSL 模式选「完全」，不要选「完全（严格）」——源站是自签证书，严格模式会报错。链接不用换。真证书这次没签成，放行 80/443 后运行 sbc 选「更新证书」可重试。"
+  # 先写配置成功再落 env：裸调用 write_config 的 exit 会把整个安装
+  # 杀掉、还留下 env 已是 self、配置仍是 acme 的不一致。子进程挡住
+  # exit，失败就保留原配置与原 env 不动、只报错返回，安装照常收尾
+  if ! ( write_config ); then
+    echo "[错误] 回落自签时新配置校验失败：已保留原配置不变，请稍后运行 sbc 选「更新证书」重试"
+    TLS_CERT_MODE="acme"
+    return 1
+  fi
   save_env
-  write_config
   restart_service
   return 1
 }
@@ -1330,7 +1557,13 @@ state_backup() {
   for _f in "$ENV_FILE" "$SB_DIR/sb.json" "$WARP_ENV_FILE" \
             "$SB_DIR/cert.pem" "$SB_DIR/private.key" \
             "$SB_DIR/hy2-cert.pem" "$SB_DIR/hy2-key.pem"; do
-    if [[ -f "$_f" ]]; then cp -f "$_f" "$_f.bak" 2>/dev/null || true; else rm -f "$_f.bak"; fi
+    if [[ -f "$_f" ]]; then
+      # 备份失败不许静默：拿残缺备份或上一轮残留的 .bak 去回滚，会恢
+      # 复出新旧混合的状态、比不回滚更糟——立即报错中止本次操作
+      cp -f "$_f" "$_f.bak" || { echo "[错误] 备份 $_f 失败（磁盘满或权限问题），本次操作已中止、未做任何修改" >&2; return 1; }
+    else
+      rm -f "$_f.bak"
+    fi
   done
 }
 
@@ -1340,21 +1573,38 @@ state_clear_backup() {
         "$SB_DIR/hy2-cert.pem.bak" "$SB_DIR/hy2-key.pem.bak"
 }
 
-# 恢复备份并重启旧配置；warp.env 原本不存在时按「原本没有」处理（删除）。
-# 重启验活成功才清备份，失败则保留备份并明确报错
+# 单个文件的恢复：有 .bak 就恢复，没有就删掉现文件——「原本不存在」
+# 对全部文件一视同仁，不让没备份的新文件留下来冒充旧状态
+state_restore_one() {
+  local _f="$1"
+  if [[ -f "$_f.bak" ]]; then
+    cp -f "$_f.bak" "$_f" || true
+  else
+    rm -f "$_f"
+  fi
+}
+
+# 恢复备份并重启旧配置。重启验活成功才清备份，失败则保留备份并明确报错
 state_rollback() {
   local _f
-  [[ -f "$ENV_FILE.bak" ]] && cp -f "$ENV_FILE.bak" "$ENV_FILE" || true
-  [[ -f "$SB_DIR/sb.json.bak" ]] && cp -f "$SB_DIR/sb.json.bak" "$SB_DIR/sb.json" || true
-  if [[ -f "$WARP_ENV_FILE.bak" ]]; then
-    cp -f "$WARP_ENV_FILE.bak" "$WARP_ENV_FILE"
-  else
-    rm -f "$WARP_ENV_FILE"
-  fi
+  state_restore_one "$ENV_FILE"
+  state_restore_one "$SB_DIR/sb.json"
+  state_restore_one "$WARP_ENV_FILE"
   for _f in cert.pem private.key hy2-cert.pem hy2-key.pem; do
-    [[ -f "$SB_DIR/$_f.bak" ]] && cp -f "$SB_DIR/$_f.bak" "$SB_DIR/$_f" || true
+    state_restore_one "$SB_DIR/$_f"
   done
-  . "$ENV_FILE" 2>/dev/null || true
+  # env 回读改 grep 解析（与 warp.env/argo.env 的「只解析、从不 source」
+  # 同口径）：回滚是补救路径，更不该把状态文件当 shell 代码跑一遍
+  if [[ -f "$ENV_FILE" ]]; then
+    local _k _v
+    for _k in UUID PRIVKEY PUBKEY SHORTID PORT_REALITY PORT_VLESS PORT_VMESS PORT_HY2 \
+              PORT_TUIC PORT_ANYTLS PORT_SS PORT_TROJAN PORT_NAIVE PORT_VTLS \
+              HY2_PASS SS_KEY TROJAN_PASS TUIC_PASS ANYTLS_PASS NAIVE_USER NAIVE_PASS \
+              TLS_DOMAIN TLS_DOMAIN_AUTO TLS_CERT_MODE TLS_ACME_CHALLENGE PUBLIC_IP; do
+      _v=$(grep "^${_k}=" "$ENV_FILE" 2>/dev/null | cut -d'"' -f2 || true)
+      [[ -n "$_v" ]] && printf -v "$_k" '%s' "$_v"
+    done
+  fi
   if ( setup_service ); then
     state_clear_backup
   else
@@ -1408,9 +1658,9 @@ write_config() {
       _ep=$(warp_endpoint_json)
       _ep_tail=",
   \"endpoints\": [$_ep]"
-      # route 字段与探针共用 warp_route_extra 一处生成：all 全落 warp；
-      # ipv4 在有 v6 出口时显式让 v6 目标直连、其余落 warp（分流写在
-      # route 本身，与菜单文案「IPv4 经 WARP」一致）
+      # route 字段与探针共用 warp_route_extra 一处生成：有 v6 出口时
+      # 两种模式都显式让 v6 目标直连、其余落 warp（分流写在 route
+      # 本身，与菜单文案一致）
       _warp_route=$(warp_route_extra)
     else
       echo "[警告] WARP 模式为 $WARP_MODE 但注册参数不齐全，本次配置不启用 WARP（可在菜单「WARP 出站」里重新开启）"
@@ -1433,7 +1683,7 @@ write_config() {
   fi
   # 先写临时文件、校验通过再改名：校验失败时旧 sb.json 原样保留，不留
   # 「env 已是新值、配置已被坏文件覆盖」的半成品
-  local _cfg_tmp="$SB_DIR/sb.json.tmp"
+  local _cfg_tmp="$SB_DIR/sb.json.tmp.$$"
   cat > "$_cfg_tmp" <<EOF
 {
   "log": {"level": "info", "timestamp": true},
@@ -1561,45 +1811,126 @@ ensure_cron_running() {
       fi
     fi
     echo "[警告] 未能启用 cron 服务：重启后 Argo 隧道（及无 systemd 时的 sing-box）无法自动拉起，请手动启用 cron/crond 服务"
+  else
+    # 无 systemd（OpenRC/sysvinit 等）：本节开头承诺的「统一保证」在这
+    # 类系统上落地为验活——守护在跑就明说，不在就警告（脚本无权替这
+    # 类系统拉起服务，只能提醒），不让整段静默落空
+    if pgrep -x cron >/dev/null 2>&1 || pgrep -x crond >/dev/null 2>&1 || pgrep -x dcron >/dev/null 2>&1; then
+      echo "[信息] cron 守护运行中（非 systemd 环境），@reboot 自启可用"
+    else
+      echo "[警告] 未检测到 cron 守护进程：重启后 Argo 隧道（及无 systemd 时的 sing-box）无法自动拉起，请手动启动 cron 服务"
+    fi
   fi
 }
 
 #----------------------------- 8. 防火墙 --------------------------------------
-open_firewall() {
-  local ports="$PORT_REALITY $PORT_VMESS $PORT_HY2 $PORT_TUIC $PORT_ANYTLS $PORT_SS $PORT_TROJAN $PORT_NAIVE $PORT_VTLS"
-  echo "[信息] 放行防火墙端口：${ports}（TCP+UDP）…"
-  local p
+# 规则生命周期（记录文件 $FW_RULES_FILE，每行一个「端口/协议」）：
+# 按协议最小化放行——Reality/VMess/AnyTLS/Trojan/Naive/VTLS 只走 TCP、
+# HY2/TUIC 只走 UDP、SS 两者都要，不再九端口 TCP+UDP 全开白扩攻击面。
+# 每次 open_firewall 按期望集全量放行（各后端都幂等），再把记录里有、
+# 期望里没有的旧规则逐条回收（换端口/重置身份后旧口不再留着）；卸载
+# 按记录逐条删。80/tcp 是 ACME 的粘性记录：open_firewall 不回收它
+# （核心续期要用），只在卸载时随记录删除。
+
+# 当前应放行的「端口/协议」集合（每行一个，排序去重）
+fw_desired_pairs() {
+  printf '%s\n' \
+    "${PORT_REALITY:-}/tcp" "${PORT_VMESS:-}/tcp" "${PORT_HY2:-}/udp" "${PORT_TUIC:-}/udp" \
+    "${PORT_ANYTLS:-}/tcp" "${PORT_SS:-}/tcp" "${PORT_SS:-}/udp" "${PORT_TROJAN:-}/tcp" \
+    "${PORT_NAIVE:-}/tcp" "${PORT_VTLS:-}/tcp" | grep -E '^[0-9]+/(tcp|udp)$' | sort -u
+}
+
+fw_recorded_pairs() {
+  [[ -f "$FW_RULES_FILE" ]] || return 0
+  grep -E '^[0-9]+/(tcp|udp)$' "$FW_RULES_FILE" 2>/dev/null | sort -u || true
+}
+
+fw_write_record() {  # 标准输入读入「端口/协议」行，排序去重后原子落盘
+  sort -u > "$FW_RULES_FILE.tmp.$$" && mv -f "$FW_RULES_FILE.tmp.$$" "$FW_RULES_FILE"
+}
+
+# 对单个「端口/协议」在各后端执行 allow|delete：firewalld（永久规则）、
+# ufw、iptables＋ip6tables 三家口径一致，全部 || true——单个后端失败
+# （含个别版本 firewall-cmd 对 ALREADY_ENABLED 返回非零）不许中断安装
+fw_apply_one() {  # $1=allow|delete $2=port $3=proto
+  local _act="$1" _p="$2" _pr="$3"
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-    for p in $ports; do
-      firewall-cmd --permanent --add-port="${p}/tcp" >/dev/null 2>&1
-      firewall-cmd --permanent --add-port="${p}/udp" >/dev/null 2>&1
-    done
-    firewall-cmd --reload >/dev/null 2>&1 || true
+    if [[ "$_act" == "allow" ]]; then
+      firewall-cmd --permanent --add-port="${_p}/${_pr}" >/dev/null 2>&1 || true
+    else
+      firewall-cmd --permanent --remove-port="${_p}/${_pr}" >/dev/null 2>&1 || true
+    fi
   fi
   if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-    for p in $ports; do
-      ufw allow "${p}/tcp" >/dev/null 2>&1
-      ufw allow "${p}/udp" >/dev/null 2>&1
-    done
+    if [[ "$_act" == "allow" ]]; then
+      ufw allow "${_p}/${_pr}" >/dev/null 2>&1 || true
+    else
+      ufw delete allow "${_p}/${_pr}" >/dev/null 2>&1 || true
+    fi
   fi
   if command -v iptables >/dev/null 2>&1; then
-    for p in $ports; do
-      iptables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
-        || iptables -I INPUT 1 -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
-      iptables -C INPUT -p udp --dport "$p" -j ACCEPT 2>/dev/null \
-        || iptables -I INPUT 1 -p udp --dport "$p" -j ACCEPT 2>/dev/null || true
-    done
-    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+    if [[ "$_act" == "allow" ]]; then
+      iptables -C INPUT -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null \
+        || iptables -I INPUT 1 -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null || true
+    else
+      iptables -D INPUT -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null || true
+    fi
   fi
   if command -v ip6tables >/dev/null 2>&1; then
-    for p in $ports; do
-      ip6tables -C INPUT -p tcp --dport "$p" -j ACCEPT 2>/dev/null \
-        || ip6tables -I INPUT 1 -p tcp --dport "$p" -j ACCEPT 2>/dev/null || true
-      ip6tables -C INPUT -p udp --dport "$p" -j ACCEPT 2>/dev/null \
-        || ip6tables -I INPUT 1 -p udp --dport "$p" -j ACCEPT 2>/dev/null || true
-    done
+    if [[ "$_act" == "allow" ]]; then
+      ip6tables -C INPUT -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null \
+        || ip6tables -I INPUT 1 -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null || true
+    else
+      ip6tables -D INPUT -p "$_pr" --dport "$_p" -j ACCEPT 2>/dev/null || true
+    fi
   fi
-  local first_port="${ports%% *}" fw_ok=0
+}
+
+fw_reload_persist() {
+  if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+    firewall-cmd --reload >/dev/null 2>&1 || true
+  fi
+  if command -v iptables >/dev/null 2>&1; then
+    command -v netfilter-persistent >/dev/null 2>&1 && netfilter-persistent save >/dev/null 2>&1 || true
+  fi
+}
+
+open_firewall() {
+  local _desired _recorded _stale _pair _p
+  _desired=$(fw_desired_pairs)
+  if [[ -f "$FW_RULES_FILE" ]]; then
+    _recorded=$(fw_recorded_pairs)
+  else
+    # 无记录（旧版装机或全新机）：按旧版「九端口 TCP+UDP 全放行」的形
+    # 状假定既有记录，让下面的回收把旧版多开的那半边一并清掉；全新
+    # 机上这些删除都是查无此规则的无操作
+    _recorded=$(for _p in ${PORT_REALITY:-} ${PORT_VMESS:-} ${PORT_HY2:-} ${PORT_TUIC:-} ${PORT_ANYTLS:-} ${PORT_SS:-} ${PORT_TROJAN:-} ${PORT_NAIVE:-} ${PORT_VTLS:-}; do
+        printf '%s\n' "$_p/tcp" "$_p/udp"
+      done | grep -E '^[0-9]+/(tcp|udp)$' | sort -u)
+  fi
+  echo "[信息] 放行防火墙端口（按协议拆分）：$(printf '%s' "$_desired" | tr '\n' ' ')…"
+  while IFS= read -r _pair; do
+    [[ -n "$_pair" ]] || continue
+    fw_apply_one allow "${_pair%/*}" "${_pair#*/}"
+  done <<< "$_desired"
+  # 回收旧规则：记录里有、期望里没有的（80/tcp 粘性记录除外）
+  _stale=$(comm -23 <(printf '%s\n' "$_recorded") <(printf '%s\n' "$_desired") | grep -vx '80/tcp' || true)
+  if [[ -n "${_stale// }" ]]; then
+    echo "[信息] 回收不再使用的旧防火墙规则：$(printf '%s' "$_stale" | tr '\n' ' ')"
+    while IFS= read -r _pair; do
+      [[ -n "$_pair" ]] || continue
+      fw_apply_one delete "${_pair%/*}" "${_pair#*/}"
+    done <<< "$_stale"
+  fi
+  fw_reload_persist
+  # 落盘新记录：期望集＋粘性的 80/tcp（此前记过就保留）
+  if printf '%s\n' "$_recorded" | grep -qx '80/tcp'; then
+    { printf '%s\n' "$_desired"; printf '%s\n' '80/tcp'; } | fw_write_record
+  else
+    printf '%s\n' "$_desired" | fw_write_record
+  fi
+  # 验活：任一后端能查到第一个端口（Reality，TCP）的规则即算放行成功
+  local first_port="${PORT_REALITY:-}" fw_ok=0
   if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null \
      && firewall-cmd --list-ports 2>/dev/null | grep -qw "${first_port}/tcp"; then
     fw_ok=1
@@ -1617,13 +1948,29 @@ open_firewall() {
     echo "[信息] 防火墙已放行"
   else
     echo "[警告] 未能确认防火墙放行成功（本机可能使用纯 nftables 等未覆盖的防火墙）"
-    echo "[警告] 请手动放行端口：${ports}（TCP+UDP），云厂商安全组同样需要放行"
+    echo "[警告] 请手动按协议放行：Reality/VMess/AnyTLS/Trojan/Naive/VTLS 走 TCP、HY2/TUIC 走 UDP、SS 两者（端口见上），云厂商安全组同样需要放行"
   fi
 }
 
 fix_selinux() {
   if command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce 2>/dev/null)" == "Enforcing" ]]; then
-    echo "[信息] 检测到 SELinux 为 Enforcing，切换为 Permissive（卸载时不自动还原，卸载结尾会再提醒）…"
+    # 先试窄修复：给九个端口打 semanage 标签（http_port_t 是服务类端口
+    # 的通用标签），全成功就保持 Enforcing、不动系统级策略；任一步
+    # 失败（或没有 semanage）才回退整机 Permissive 并醒目提示
+    if command -v semanage >/dev/null 2>&1; then
+      local _ok=1 _pair
+      for _pair in $(fw_desired_pairs); do
+        semanage port -a -t http_port_t -p "${_pair#*/}" "${_pair%/*}" 2>/dev/null \
+          || semanage port -m -t http_port_t -p "${_pair#*/}" "${_pair%/*}" 2>/dev/null \
+          || _ok=0
+      done
+      if (( _ok == 1 )); then
+        echo "[信息] SELinux 为 Enforcing：已给九个节点端口打上 semanage 端口标签，保持 Enforcing 不变"
+        return 0
+      fi
+      echo "[警告] semanage 端口打标未全部成功，回退到 Permissive 方案"
+    fi
+    echo "[警告] 检测到 SELinux 为 Enforcing 且无法用端口标签放行，切换为 Permissive（卸载时不自动还原，卸载结尾会再提醒）…"
     setenforce 0 2>/dev/null || true
     [[ -f /etc/selinux/config ]] && sed -i 's/^SELINUX=enforcing/SELINUX=permissive/' /etc/selinux/config
   fi
@@ -1652,7 +1999,12 @@ setup_service() {
         echo "[警告] 检测到已存在的 sing-box 服务（非本脚本安装）：本脚本改用 $UNIT 与其共存，请注意端口不要冲突"
       fi
     fi
-    cat > "/etc/systemd/system/${UNIT}.service" <<EOF
+    # unit 原子落盘（先写临时文件再改名），别让写一半的 unit 被
+    # daemon-reload 读到；收紧项：ProtectSystem=strict 把系统目录只读
+    # 挂载，服务只需写 $SB_DIR（配置/证书/ACME 数据都在里面），单独
+    # 以 ReadWritePaths 放行——核心不写家目录与其他路径，实测无碍
+    local _unit_tmp="/etc/systemd/system/${UNIT}.service.tmp"
+    cat > "$_unit_tmp" <<EOF
 [Unit]
 Description=sing-box-coexist service
 After=network.target nss-lookup.target
@@ -1668,10 +2020,13 @@ ExecStart=$SB_DIR/sing-box run -c $SB_DIR/sb.json
 Restart=on-failure
 RestartSec=10
 LimitNOFILE=infinity
+ProtectSystem=strict
+ReadWritePaths=$SB_DIR
 
 [Install]
 WantedBy=multi-user.target
 EOF
+    mv -f "$_unit_tmp" "/etc/systemd/system/${UNIT}.service"
     systemctl daemon-reload
     systemctl enable "$UNIT" >/dev/null 2>&1 || true
     systemctl restart "$UNIT" || true
@@ -1697,6 +2052,9 @@ EOF
   fi
 }
 
+# 重启并验活：验活通过返回 0、失败返回 1（此前恒返回 0，调用方看
+# 返回值时感知不到失败）。不关心成败的调用方请显式 || true 承接——
+# 本函数自己的 [错误] 输出与日志摘录照常打，不会静默
 restart_service() {
   # 分流只认 systemd 是否真在跑：无 systemd 的机器上残留 unit 文件会让
   # 「is-active 或 unit 存在」的旧判法误入 systemctl 路径、失败后永不回退
@@ -1705,10 +2063,12 @@ restart_service() {
     # 重启后验活（与 setup_service 对齐）：systemctl restart 返回成功不等于进程
     # 活着——新配置若端口冲突，进程随即退出，不验活就会打印新链接报喜（静默失败）
     sleep 2
-    if ! systemctl is-active --quiet "$UNIT"; then
-      echo "[错误] 重启后服务未运行，日志如下："
-      journalctl -u "$UNIT" --no-pager -n 20 2>/dev/null || true
+    if systemctl is-active --quiet "$UNIT"; then
+      return 0
     fi
+    echo "[错误] 重启后服务未运行，日志如下："
+    journalctl -u "$UNIT" --no-pager -n 20 2>/dev/null || true
+    return 1
   else
     pkill -f "$SB_DIR/sing-box run" >/dev/null 2>&1 || true
     sleep 1
@@ -1717,10 +2077,11 @@ restart_service() {
     sleep 2
     if pgrep -f "$SB_DIR/sing-box run" >/dev/null 2>&1; then
       echo "[信息] 已重启（后台模式）"
-    else
-      echo "[错误] 重启后服务未运行（后台模式），日志最后几行："
-      tail -n 10 /var/log/sing-box-coexist.log 2>/dev/null || true
+      return 0
     fi
+    echo "[错误] 重启后服务未运行（后台模式），日志最后几行："
+    tail -n 10 /var/log/sing-box-coexist.log 2>/dev/null || true
+    return 1
   fi
 }
 
@@ -1733,18 +2094,16 @@ setup_shortcut() {
     chmod 755 "$SB_DIR/sing-box-coexist.sh" 2>/dev/null || true
   fi
   if [[ ! -f "$SB_DIR/sing-box-coexist.sh" ]]; then
-    # 副本优先取与当前运行版本相同的 coexist-v tag：默认拉 main 会让
-    # sbc 之后跑的是未发布/不一致的副本；tag 取不到才回退 main
-    local tmp _src
+    # 副本只取与当前运行版本相同的 coexist-v tag：拉 main 会让 sbc 之后
+    # 跑未发布/不一致的副本，与自更新「不回落 main」同口径；tag 取不
+    # 到就不存副本（下面统一警告），绝不拿未发布代码顶上
+    local tmp
     tmp=$(mktemp)
-    for _src in "coexist-v${SCRIPT_VERSION}" "main"; do
-      if curl -fsSL --max-time 30 -o "$tmp" \
-          "https://raw.githubusercontent.com/${REPO}/${_src}/sing-box-coexist.sh" 2>/dev/null \
-         && head -n 1 "$tmp" | grep -q '^#!/bin/bash' && grep -q 'sing-box-coexist' "$tmp"; then
-        install -m 755 "$tmp" "$SB_DIR/sing-box-coexist.sh"
-        break
-      fi
-    done
+    if curl -fsSL --max-time 30 -o "$tmp" \
+        "https://raw.githubusercontent.com/${REPO}/coexist-v${SCRIPT_VERSION}/sing-box-coexist.sh" 2>/dev/null \
+       && head -n 1 "$tmp" | grep -q '^#!/bin/bash' && grep -q 'sing-box-coexist' "$tmp"; then
+      install -m 755 "$tmp" "$SB_DIR/sing-box-coexist.sh"
+    fi
     rm -f "$tmp"
   fi
   if [[ ! -f "$SB_DIR/sing-box-coexist.sh" ]]; then
@@ -1792,10 +2151,20 @@ latest_coexist_version() {
     | sed -n 's/^coexist-v//p' | sort -V | tail -n 1 || true
 }
 
+# git blob 对象的 sha1（"blob <字节数>\0" + 内容）：与 GitHub Contents
+# API 给出的文件 sha 是同一算法。sha1sum 在 coreutils 里、依赖已保证
+git_blob_sha1() {
+  local _f="$1" _size
+  _size=$(wc -c < "$_f" | tr -d ' ')
+  { printf 'blob %s\0' "$_size"; cat "$_f"; } | sha1sum 2>/dev/null | awk '{print $1}'
+}
+
 # 拉最新版脚本到 $1：只跟随最高的 coexist-v 正式 Release（按前缀取版、
 # 不串到别的版本线）；取不到 tag 直接失败——不再回落 main 分支的未发布
-# 代码（那会把「更新」变成装上未经发布的版本）。每个源都校验内容标识
-# + bash -n 通过才算数
+# 代码（那会把「更新」变成装上未经发布的版本）。完整性与核心下载同
+# 口径 fail-closed：期望值取自 GitHub API（该 tag 下脚本文件的 git
+# blob sha），下载内容算出的 blob sha 对不上即弃——CDN 镜像被污染时，
+# 一份「带标识、语法合法」的脚本也过不了这一关；校验值取不到单独报错
 fetch_latest_script() {
   local dest="$1"
   local ts url tag=""
@@ -1807,6 +2176,14 @@ fetch_latest_script() {
     echo "[错误] 没取到任何 coexist-v 正式版 Release，脚本未更新" >&2
     return 1
   fi
+  local _want_sha
+  _want_sha=$(curl -fsSL --retry 2 --max-time 15 \
+    "https://api.github.com/repos/${REPO}/contents/sing-box-coexist.sh?ref=${tag}" 2>/dev/null \
+    | jq -r '.sha // empty' 2>/dev/null || true)
+  if [[ -z "$_want_sha" ]]; then
+    echo "[错误] 无法取得 ${tag} 的官方校验值（api.github.com 不可达），脚本未更新" >&2
+    return 1
+  fi
   local urls=(
     "https://raw.githubusercontent.com/${REPO}/${tag}/sing-box-coexist.sh?t=${ts}"
     "https://cdn.jsdelivr.net/gh/${REPO}@${tag}/sing-box-coexist.sh"
@@ -1814,10 +2191,11 @@ fetch_latest_script() {
   for url in "${urls[@]}"; do
     if curl -fsSL --max-time 60 --retry 2 "$url" -o "$dest" \
        && grep -q "sing-box-coexist 一键安装脚本" "$dest" \
-       && bash -n "$dest" 2>/dev/null; then
+       && bash -n "$dest" 2>/dev/null \
+       && [[ "$(git_blob_sha1 "$dest")" == "$_want_sha" ]]; then
       return 0
     fi
-    echo "[警告] 从 ${url%%\?*} 获取失败，尝试备用源…"
+    echo "[警告] 从 ${url%%\?*} 获取失败或完整性校验不通过，尝试备用源…"
   done
   return 1
 }
@@ -1831,8 +2209,15 @@ do_update_script() {
   if fetch_latest_script "$tmpfile"; then
     local newver=""
     newver=$(grep -m1 '^SCRIPT_VERSION=' "$tmpfile" | cut -d'"' -f2 || true)
+    # 版本号解析不出来 = 视为失败、禁止覆盖：此前空值会让下面的版本
+    # 守卫整体跳过，一份解析不出版本的脚本也能把本体换掉
+    if [[ -z "$newver" ]]; then
+      rm -f "$tmpfile"
+      echo "[错误] 下载到的脚本解析不出版本号，已放弃更新（未覆盖现有脚本）"
+      return 1
+    fi
     # 版本比较：不高于当前版本就不覆盖（同版重装/取到旧版都只提示）
-    if [[ -n "$newver" ]] && ! ver_newer "$newver" "$SCRIPT_VERSION"; then
+    if ! ver_newer "$newver" "$SCRIPT_VERSION"; then
       rm -f "$tmpfile"
       echo "[信息] 脚本已是最新（当前 v${SCRIPT_VERSION}，远端 v${newver}），未做更新"
       return 0
@@ -1840,11 +2225,7 @@ do_update_script() {
     install -m 755 "$tmpfile" "$SB_DIR/sing-box-coexist.sh"
     rm -f "$tmpfile"
     write_sbc_wrapper
-    if [[ -n "$newver" ]]; then
-      echo "[完成] 脚本已更新到 v$newver"
-    else
-      echo "[完成] 脚本已更新到最新版"
-    fi
+    echo "[完成] 脚本已更新到 v$newver"
     return 0
   fi
   rm -f "$tmpfile"
@@ -1883,7 +2264,8 @@ vtls_local_check() {
 # 之后可经菜单「WARP 出站」开关、切换模式。
 # 模式：off=关闭；ipv4=IPv4 目的地经 WARP（给纯 IPv6 机器补 IPv4 出口：
 # route 为 final: warp，无 v6 出口时域名先按 ipv4_only 只解析出 v4 再经
-# WARP 出去）；all=全部流量经 WARP。
+# WARP 出去）；all=全部流量经 WARP。两种开启模式在机器有 IPv6 出口时
+# 都让 IPv6 目标直连（见 warp_route_extra），WARP 只承载 IPv4 目标。
 
 # 读取 warp.env 到全局变量；文件不存在或字段被污染时按关闭处理
 load_warp_env() {
@@ -1935,6 +2317,23 @@ fi
 if [[ -n "$WARP_MTU" && ! "$WARP_MTU" =~ ^[0-9]+$ ]]; then
 WARP_MTU=""
 fi
+# 其余字段一并校验（与私钥同等处理：任一非空字段被污染就整份状态
+# 作废，不拿坏值拼 JSON——PORT 此前裸拼进 endpoint 的数字字段，HOST/
+# V4/V6/PEER_KEY/LICENSE 污染同样能生成坏配置或假 WARP）
+local _bad=0
+if [[ -n "$WARP_PEER_KEY" && ! "$WARP_PEER_KEY" =~ ^[A-Za-z0-9+/]{42,44}={0,2}$ ]]; then _bad=1; fi
+if [[ -n "$WARP_ENDPOINT_PORT" && ! "$WARP_ENDPOINT_PORT" =~ ^[0-9]+$ ]]; then _bad=1; fi
+if [[ "$WARP_ENDPOINT_PORT" =~ ^[0-9]+$ ]] && (( 10#$WARP_ENDPOINT_PORT < 1 || 10#$WARP_ENDPOINT_PORT > 65535 )); then _bad=1; fi
+if [[ -n "$WARP_ENDPOINT_HOST" && ! "$WARP_ENDPOINT_HOST" =~ ^[A-Za-z0-9.-]+$ && ! "$WARP_ENDPOINT_HOST" =~ ^[0-9a-fA-F:]+$ ]]; then _bad=1; fi
+if [[ -n "$WARP_V4" ]] && ! ip_format_ok "$WARP_V4"; then _bad=1; fi
+if [[ -n "$WARP_V6" ]] && ! ip_format_ok "$WARP_V6"; then _bad=1; fi
+if [[ -n "$WARP_LICENSE" && ! "$WARP_LICENSE" =~ ^[A-Za-z0-9+/=_-]+$ ]]; then _bad=1; fi
+if (( _bad == 1 )); then
+echo "[警告] warp.env 中的 WARP 参数格式异常，已忽略现有 WARP 状态" >&2
+WARP_MODE="off"; WARP_PRIVATE_KEY=""; WARP_V4=""; WARP_V6=""; WARP_RESERVED=""
+WARP_PEER_KEY=""; WARP_ENDPOINT_HOST=""; WARP_ENDPOINT_PORT=""; WARP_MTU=""
+WARP_ACCOUNT="free"; WARP_LICENSE=""
+fi
 return 0
 }
 
@@ -1944,9 +2343,11 @@ warp_profile_complete() {
 && -n "$WARP_ENDPOINT_HOST" && -n "$WARP_ENDPOINT_PORT" ]]
 }
 
-# 原子落盘：先写临时文件再改名，避免中途断电/中断留下半份 warp.env
+# 原子落盘：先写临时文件再改名，避免中途断电/中断留下半份 warp.env。
+# 临时名带 PID 防并发覆盖；权限先在临时文件上定好再改名（与 sb.json/
+# auto.env 同口径，不靠 umask 兜底）
 save_warp_env() {
-local _tmp="$WARP_ENV_FILE.tmp"
+local _tmp="$WARP_ENV_FILE.tmp.$$"
 {
 printf 'WARP_MODE="%s"\n' "${WARP_MODE:-off}"
 printf 'WARP_PRIVATE_KEY="%s"\n' "$WARP_PRIVATE_KEY"
@@ -1959,42 +2360,48 @@ printf 'WARP_ENDPOINT_PORT="%s"\n' "$WARP_ENDPOINT_PORT"
 printf 'WARP_MTU="%s"\n' "$WARP_MTU"
 printf 'WARP_ACCOUNT="%s"\n' "${WARP_ACCOUNT:-free}"
 printf 'WARP_LICENSE="%s"\n' "$WARP_LICENSE"
-} > "$_tmp" && mv -f "$_tmp" "$WARP_ENV_FILE"
+} > "$_tmp" && chmod 600 "$_tmp" && mv -f "$_tmp" "$WARP_ENV_FILE"
 chmod 600 "$WARP_ENV_FILE"
 }
 
 warp_mode_desc() {
 case "${WARP_MODE:-off}" in
 ipv4) echo "IPv4 经 WARP（域名按 IPv4 解析后经 WARP）";;
-all) echo "全部流量经 WARP";;
+all) echo "全部流量经 WARP（有 IPv6 出口时 IPv6 目标直连）";;
 *) echo "关闭";;
 esac
 }
 
-# 上联 MTU：默认路由网卡的 MTU（v4 默认路由取不到时退到 v6 默认路由，
-# 纯 IPv6 机只有 v6 默认路由）；取不到时输出空，调用方按原值处理、不报错。
+# 上联 MTU：v4 与 v6 两条默认路由的网卡都看、取较小值——WireGuard
+# 端点是双栈解析、握手可能走任一族，只按一块网卡（旧版先 v4）算在
+# 双默认路由异网卡异 MTU 时会偏大，偏大正是「连上没流量」；取不到时
+# 输出空，调用方按原值处理、不报错。
 uplink_mtu() {
 command -v ip >/dev/null 2>&1 || return 0
-local _dev
-_dev=$(restricted_net_dev)
-if [[ -z "$_dev" ]]; then
-_dev=$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
-fi
-[[ -n "$_dev" ]] || return 0
-ip -o link show dev "$_dev" 2>/dev/null | grep -o 'mtu [0-9]*' | head -n 1 | awk '{print $2}'
+local _dev _mtu _best=""
+for _dev in $( { restricted_net_dev; ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'; } | awk 'NF && !seen[$0]++'); do
+_mtu=$(ip -o link show dev "$_dev" 2>/dev/null | grep -o 'mtu [0-9]*' | head -n 1 | awk '{print $2}')
+[[ "$_mtu" =~ ^[0-9]+$ ]] || continue
+if [[ -z "$_best" ]] || (( _mtu < _best )); then _best="$_mtu"; fi
+done
+printf '%s' "$_best"
 }
 
 # WARP 端点实际 MTU：wgcf 默认写 1280；上联 MTU 小时须留封装余量，否则
 # TLS 大包丢包、体感「连上没流量」（2026-11-27 ASCS 实证：上联 1280 时
-# 1280 与 1200 均不通、1152 通）。规则：min(原值, 上联-128)，下限 576；
-# 上联取不到时原值不动——上联 1500 的机器生成的配置与此前逐字节一致。
+# 1280 与 1200 均不通、1152 通）。规则：min(原值, 上联-128)；上联本身
+# 小于 704 时不再强抬 576 下限——抬回去反而超过链路预算、照样丢大包
+# （等价于下限取 min(576, 上联-128)）；上联取不到时原值不动——上联
+# 1500 的机器生成的配置与此前逐字节一致。
 warp_effective_mtu() {
 local _mtu="${WARP_MTU:-1280}" _up
 [[ "$_mtu" =~ ^[0-9]+$ ]] || _mtu=1280
 _up=$(uplink_mtu)
-if [[ "$_up" =~ ^[0-9]+$ ]] && (( _up - 128 < _mtu )); then
-_mtu=$((_up - 128))
-(( _mtu < 576 )) && _mtu=576
+if [[ "$_up" =~ ^[0-9]+$ ]]; then
+local _cap=$((_up - 128))
+if (( _cap > 0 && _cap < _mtu )); then
+_mtu=$_cap
+fi
 fi
 printf '%s' "$_mtu"
 }
@@ -2003,14 +2410,20 @@ printf '%s' "$_mtu"
 warp_endpoint_json() {
 local _addr="\"$WARP_V4/32\""
 [[ -n "$WARP_V6" ]] && _addr="$_addr, \"$WARP_V6/128\""
-# endpoint 永不输出 reserved 字段（与 load_warp_env 的存量清洗双保险）
-printf '%s' "{\"type\": \"wireguard\", \"tag\": \"warp\", \"address\": [$_addr], \"private_key\": \"$WARP_PRIVATE_KEY\", \"mtu\": $(warp_effective_mtu), \"peers\": [{\"address\": \"$WARP_ENDPOINT_HOST\", \"port\": $WARP_ENDPOINT_PORT, \"public_key\": \"$WARP_PEER_KEY\", \"allowed_ips\": [\"0.0.0.0/0\", \"::/0\"]}]}"
+# endpoint 永不输出 reserved 字段（与 load_warp_env 的存量清洗双保险）。
+# peer 带 persistent_keepalive_interval 25（秒）：会话一直有保活包往来，
+# 不让对端把长时间静默的会话当死会话扔掉（2026-12-01/02 srv29844 两次
+# WARP 会话死亡、出站全超时，重启服务重握手才恢复——保活是对症预防，
+# 配合 warp_route_extra 的地址族分流把会话死亡的影响面压到最小）
+printf '%s' "{\"type\": \"wireguard\", \"tag\": \"warp\", \"address\": [$_addr], \"private_key\": \"$WARP_PRIVATE_KEY\", \"mtu\": $(warp_effective_mtu), \"peers\": [{\"address\": \"$WARP_ENDPOINT_HOST\", \"port\": $WARP_ENDPOINT_PORT, \"public_key\": \"$WARP_PEER_KEY\", \"allowed_ips\": [\"0.0.0.0/0\", \"::/0\"], \"persistent_keepalive_interval\": 25}]}"
 }
 
-# 下载 wgcf 到 $1：先走 ensure_github 的可达性引导（纯 IPv6 机经 DNS64/NAT64
-# 绕行 GitHub），再按 GitHub API 找最新版的本架构资产
+# 下载 wgcf 到 $1：锁定版本（不跟 latest），按 GitHub API 公布的资产
+# sha256 摘要校验后才许执行——它随即以 root 运行并生成 WARP 私钥材
+# 料，供应链口径与核心下载一致（摘要取不到与校验不通过分开报、都
+# 放弃）。先走 ensure_github 的可达性引导（纯 IPv6 机经 DNS64 绕行）
 warp_fetch_wgcf() {
-local _dst="$1" _arch _resp _url
+local _dst="$1" _arch _asset _url _want _got
 case "$(uname -m)" in
 x86_64) _arch="amd64";;
 aarch64) _arch="arm64";;
@@ -2020,10 +2433,13 @@ i386|i686) _arch="386";;
 *) echo "[错误] 当前架构 $(uname -m) 没有 wgcf 官方构建" >&2; return 1;;
 esac
 ensure_github || true
-_resp=$(curl -fsSL --max-time 20 --retry 2 "https://api.github.com/repos/ViRb3/wgcf/releases/latest" 2>/dev/null || true)
-_url=$(printf '%s' "$_resp" | grep -o "\"browser_download_url\": *\"[^\"]*_linux_${_arch}\"" | head -n 1 | cut -d'"' -f4 || true)
-[[ -n "$_url" ]] || { echo "[错误] 未能获取 wgcf 下载地址（GitHub 不可达或无此架构资产）" >&2; return 1;}
+_asset="wgcf_${WGCF_VERSION}_linux_${_arch}"
+_url="https://github.com/ViRb3/wgcf/releases/download/v${WGCF_VERSION}/${_asset}"
 curl -fSL --retry 2 --max-time 120 -o "$_dst" "$_url" 2>/dev/null || { echo "[错误] wgcf 下载失败" >&2; return 1;}
+_want=$(gh_asset_digest "ViRb3/wgcf" "v${WGCF_VERSION}" "$_asset")
+[[ -n "$_want" ]] || { echo "[错误] 无法取得 wgcf 的官方 sha256 摘要（api.github.com 不可达），已放弃" >&2; rm -f "$_dst"; return 1;}
+_got=$(sha256sum "$_dst" 2>/dev/null | awk '{print $1}')
+[[ "$_want" == "$_got" ]] || { echo "[错误] wgcf sha256 校验不通过，已放弃" >&2; rm -f "$_dst"; return 1;}
 chmod +x "$_dst"
 }
 
@@ -2060,8 +2476,19 @@ WARP_V6=$(printf '%s' "$_addr" | tr ',' '\n' | grep ':' | head -n 1 | cut -d/ -f
 WARP_PEER_KEY=$(grep -E '^PublicKey[[:space:]]*=' "$_conf" | head -n 1 | cut -d= -f2- | tr -d ' \r' || true)
 WARP_MTU=$(grep -E '^MTU[[:space:]]*=' "$_conf" | head -n 1 | cut -d= -f2- | tr -d ' \r' || true)
 _ep=$(grep -E '^Endpoint[[:space:]]*=' "$_conf" | head -n 1 | cut -d= -f2- | tr -d ' \r' || true)
+# Endpoint 三种形态分开解析：[v6]:port / host:port / 裸 v6（无端口，
+# 按 WARP 默认端点端口 2408）——一律按 %:* / ##*: 切会在 v6 形态下
+# 把地址切碎、端口切错（当前默认主机名不触发，手改/导入 profile 是坑）
+if [[ "$_ep" == \[*\]:* ]]; then
+WARP_ENDPOINT_HOST="${_ep#\[}"; WARP_ENDPOINT_HOST="${WARP_ENDPOINT_HOST%%\]*}"
+WARP_ENDPOINT_PORT="${_ep##*:}"
+elif [[ "$_ep" == *:* && "${_ep#*:}" == *:* ]]; then
+WARP_ENDPOINT_HOST="$_ep"
+WARP_ENDPOINT_PORT="2408"
+else
 WARP_ENDPOINT_HOST="${_ep%:*}"
 WARP_ENDPOINT_PORT="${_ep##*:}"
+fi
 # reserved：永远留空、endpoint 不写 reserved 字段。曾按 wgcf 的 client_id
 # 推导三字节写入，2026-11-27 在纯 IPv6 机（HE 地址段）上 A/B 实证：带推导
 # reserved 时 Cloudflare 不回握手，去掉后同账号同端点、内核 wg 与 sing-box
@@ -2082,14 +2509,21 @@ return 0
 }
 
 # WARP 的 route 内字段（正式配置与探针共用同一份，保证形状一致）：
-# all 模式全部落 final: warp；ipv4 模式在有 IPv6 出口时显式生成一条
-# 「IPv6 目标直连」规则、其余落 final: warp——分流写在 route 本身，不再
-# 借道 restricted_net_tail 的 ipv4_only 解析策略（无 v6 出口时域名只解析
+# 有 IPv6 出口时（ipv4、all 两种模式都一样）显式生成一条「IPv6 目标
+# 直连」规则、其余落 final: warp——分流写在 route 本身。ipv4 模式自
+# v1.2.2 起即如此；all 模式自 v1.2.3 起跟上：2026-12-01/02 srv29844
+# 两次 WARP 的 WireGuard 会话死亡、出站全超时，机器自己的 IPv6 出口
+# 其实完好——v6 目标不陪 WARP 一起死，会话再坏也只影响 IPv4 目标。
+# 无 IPv6 出口时不生成该规则：v6 目标没有直连路可走，照旧落 final:
+# warp 经 WARP 出去（WARP 本可载 v6），restricted_net_tail 的 reject
+# 叠加判定也维持原样（其按 $_extra 是否含 rules 决定是否叠加，本函数
+# 在无 v6 出口时仍不输出 rules，两边严丝合缝）。分流不再借道
+# restricted_net_tail 的 ipv4_only 解析策略（无 v6 出口时域名只解析
 # 出 v4、没有 v6 目标可分，尾段的 ipv4_only 照常启用即可）。不用
 # ip_cidr 圈 0.0.0.0/0 的旧写法：那会把 endpoint 自己的握手包圈进未建好
 # 的隧道、握手永远发不出去（真机实测定位）。
 warp_route_extra() {
-if [[ "${WARP_MODE:-off}" == "ipv4" ]] && ! no_v6_egress; then
+if ! no_v6_egress; then
 printf '%s' '"rules": [{"ip_version": 6, "action": "route", "outbound": "direct"}], "final": "warp"'
 else
 printf '%s' '"final": "warp"'
@@ -2270,8 +2704,8 @@ local _nf _dp _cg _nf_t _dp_t _cg_t
 _nf=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x "socks5h://127.0.0.1:$_port" "https://www.netflix.com/title/81280792" 2>/dev/null || true)
 _dp=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x "socks5h://127.0.0.1:$_port" "https://www.disneyplus.com/" 2>/dev/null || true)
 _cg=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 -x "socks5h://127.0.0.1:$_port" "https://api.openai.com/v1/models" 2>/dev/null || true)
-case "$_nf" in 200) _nf_t="Netflix 可看" ;; 301|302|404) _nf_t="Netflix 仅自制剧" ;; 403) _nf_t="Netflix 未解锁" ;; *) _nf_t="Netflix 不通" ;; esac
-case "$_dp" in 200|301|302) _dp_t="Disney+ 可达" ;; 403) _dp_t="Disney+ 未解锁" ;; *) _dp_t="Disney+ 不通" ;; esac
+case "$_nf" in 200) _nf_t="Netflix 可看" ;; 404) _nf_t="Netflix 仅自制剧" ;; 301|302) _nf_t="Netflix 跳转（不确定）" ;; 403) _nf_t="Netflix 未解锁" ;; *) _nf_t="Netflix 不通" ;; esac
+case "$_dp" in 200) _dp_t="Disney+ 可达" ;; 301|302) _dp_t="Disney+ 跳转（不确定）" ;; 403) _dp_t="Disney+ 未解锁" ;; *) _dp_t="Disney+ 不通" ;; esac
 case "$_cg" in 401) _cg_t="ChatGPT 可达" ;; 403) _cg_t="ChatGPT 未解锁" ;; *) _cg_t="ChatGPT 不通" ;; esac
 kill "$_pid" >/dev/null 2>&1 || true
 wait "$_pid" 2>/dev/null || true
@@ -2455,7 +2889,7 @@ if [[ "$WARP_MODE" != "off" ]] && warp_profile_complete; then
 warp_trace_info || true
 fi
 echo " 1) IPv4 经 WARP（推荐：给纯 IPv6 机器补 IPv4 出口）"
-echo " 2) 全部流量经 WARP"
+echo " 2) 全部流量经 WARP（有 IPv6 出口时 IPv6 目标直连）"
 echo " 3) 关闭 WARP 出站（配置里不留任何 WARP 内容，零成本）"
 echo " 4) 更换 WARP IP（重新注册换一套参数，出口随之变更；频繁更换可能触发 Cloudflare 注册限流）"
 echo " 0) 返回（回车/20 秒无输入默认返回）"
@@ -2537,7 +2971,7 @@ argo_load_state() {
 
 # 原子落盘：先写临时文件再改名，避免中途中断留下半份状态
 argo_save_state() {
-  local _tmp="$ARGO_ENV_FILE.tmp"
+  local _tmp="$ARGO_ENV_FILE.tmp.$$"
   {
     printf 'ARGO_ENABLED="%s"\n' "${ARGO_ENABLED:-0}"
     printf 'ARGO_MODE="%s"\n' "${ARGO_MODE:-off}"
@@ -2555,11 +2989,22 @@ argo_mode_desc() {
   esac
 }
 
-# 从 cloudflared 日志里提取当前临时隧道域名。取第二个匹配：第一个是日志里
-# api.trycloudflare.com 的提示链接，第二个才是本隧道的域名。解析逻辑集中
-# 在一处，cloudflared 改日志版式时只修这里
+# 从 cloudflared 日志里提取当前临时隧道域名：优先认「创建成功」提示
+# 行里的域名，并显式排除 api.trycloudflare.com 提示链接；定位不到提
+# 示行时退回「最后一个非 api 匹配」（启动时已清日志，正常只有一个）。
+# 此前靠「第二个匹配」猜位置：日志里只剩一个匹配时取到的正是提示
+# 链接本身，会拼出一条必坏的 Argo 链接且无报错。解析逻辑集中在一
+# 处，cloudflared 改日志版式时只修这里
 current_argo_domain() {
-  grep -a -o 'https://[^ "]*trycloudflare.com' "$SB_DIR/argo.log" 2>/dev/null | head -n 2 | tail -n 1 | sed 's|https://||' || true
+  local _d=""
+  _d=$(grep -a 'Your quick Tunnel has been created' "$SB_DIR/argo.log" 2>/dev/null \
+    | grep -a -o 'https://[A-Za-z0-9-]*\.trycloudflare\.com' \
+    | grep -vx 'https://api.trycloudflare.com' | tail -n 1 | sed 's|https://||' || true)
+  if [[ -z "$_d" ]]; then
+    _d=$(grep -a -o 'https://[A-Za-z0-9-]*\.trycloudflare\.com' "$SB_DIR/argo.log" 2>/dev/null \
+      | grep -vx 'https://api.trycloudflare.com' | tail -n 1 | sed 's|https://||' || true)
+  fi
+  printf '%s' "$_d"
 }
 
 # 有 systemd 时把 cloudflared 交给 systemd 托管（崩溃自动拉起 + 开机自启），
@@ -2571,7 +3016,11 @@ start_argo_systemd() {
   if [[ -d /run/systemd/system ]] || pidof systemd >/dev/null 2>&1; then
     local _env_line=""
     [[ -n "$env_file" ]] && _env_line="EnvironmentFile=$env_file"
-    cat > "/etc/systemd/system/${ARGO_UNIT}.service" <<EOF
+    # unit 原子落盘（临时文件＋改名），与主服务 unit 同口径；本 unit 不
+    # 加 ProtectSystem=strict：cloudflared 可能要写家目录下的状态，
+    # 主服务的收紧不照搬到它身上
+    local _unit_tmp="/etc/systemd/system/${ARGO_UNIT}.service.tmp"
+    cat > "$_unit_tmp" <<EOF
 [Unit]
 Description=cloudflared Argo tunnel (sing-box-coexist)
 After=network.target
@@ -2587,6 +3036,7 @@ StandardError=append:$SB_DIR/argo.log
 [Install]
 WantedBy=multi-user.target
 EOF
+    mv -f "$_unit_tmp" "/etc/systemd/system/${ARGO_UNIT}.service"
     chmod 600 "/etc/systemd/system/${ARGO_UNIT}.service" 2>/dev/null || true
     # 清掉老的 crontab @reboot 自启，避免与 systemd 托管双开
     if command -v crontab >/dev/null 2>&1; then
@@ -2600,11 +3050,14 @@ EOF
   return 1
 }
 
-# 确保 cloudflared 已下载：缺失时按架构拉取官方版。成功输出路径，失败返回 1
+# 确保 cloudflared 已下载：缺失时按架构拉取锁定版本的官方二进制，
+# 按 GitHub API 公布的资产 sha256 摘要校验后才落地（它要常驻 systemd
+# 以 root 运行，供应链口径与核心一致：不跟 latest、摘要取不到与校验
+# 不通过分开报、都放弃不用）。成功输出路径，失败返回 1
 ensure_cloudflared() {
   local cf="$SB_DIR/cloudflared"
   if [[ ! -x "$cf" ]]; then
-    echo "[信息] 下载 cloudflared…" >&2
+    echo "[信息] 下载 cloudflared v${CLOUDFLARED_VERSION}…" >&2
     # cloudflared 的资产命名与 sing-box 不同：官方没有 armv7 资产，arm 版即给 armv7 用；
     # 且菜单路径下 ARCH 可能未设置，这里按 uname 现算，不依赖 detect_arch
     local cf_arch
@@ -2614,12 +3067,28 @@ ensure_cloudflared() {
       armv7l) cf_arch="arm" ;;
       *) cf_arch="${ARCH:-amd64}" ;;
     esac
-    if ! curl -fSL --retry 2 --max-time 120 -o "$cf" \
-      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}"; then
+    local _asset="cloudflared-linux-${cf_arch}" _tmp _want _got
+    _tmp=$(mktemp)
+    if ! curl -fSL --retry 2 --max-time 120 -o "$_tmp" \
+      "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/${_asset}"; then
       echo "[警告] cloudflared 下载失败" >&2
+      rm -f "$_tmp"
       return 1
     fi
-    chmod +x "$cf"
+    _want=$(gh_asset_digest "cloudflare/cloudflared" "$CLOUDFLARED_VERSION" "$_asset")
+    if [[ -z "$_want" ]]; then
+      echo "[警告] 无法取得 cloudflared 的官方 sha256 摘要（api.github.com 不可达），已放弃使用本次下载" >&2
+      rm -f "$_tmp"
+      return 1
+    fi
+    _got=$(sha256sum "$_tmp" 2>/dev/null | awk '{print $1}')
+    if [[ "$_want" != "$_got" ]]; then
+      echo "[警告] cloudflared sha256 校验不通过，已放弃使用本次下载" >&2
+      rm -f "$_tmp"
+      return 1
+    fi
+    install -m 755 "$_tmp" "$cf"
+    rm -f "$_tmp"
   fi
   printf '%s' "$cf"
 }
@@ -2891,8 +3360,11 @@ load_env_or_exit() {
 # 的链接随之作废；仅当隧道没在运行时才按现行配置把它拉起来。Argo
 # 关闭时顺手清掉可能残留的单元/自启（外部手改状态文件后靠它对齐）。
 do_restart() {
-  [[ -f "$ENV_FILE" ]] && . "$ENV_FILE"
-  restart_service
+  # 与其他子命令共用同一道存在性守卫：未安装时给统一提示，而不是
+  # 让 systemctl 对着不存在的单元报一串看不懂的错
+  [[ -f "$ENV_FILE" ]] || { echo "[错误] 尚未安装，请先运行安装"; return 1; }
+  . "$ENV_FILE"
+  restart_service || true
   argo_load_state
   if [[ "$ARGO_ENABLED" != "1" ]]; then
     if argo_unit_diverged; then stop_argo; fi
@@ -2993,6 +3465,45 @@ argo_port_change_note() {
 }
 
 #----------------------------- 10. 链接 ---------------------------------------
+# 只探 IPv4 的公网地址（裸地址输出，探不到输出空）。候选必须过
+# ip_format_ok 严验：探测源返回垃圾串（999.999.999.999 之类）不许
+# 直进链接与证书 SAN
+_get_ip4() {
+  local src ip=""
+  for src in "https://icanhazip.com" "https://ip.sb" "https://ifconfig.me/ip" "https://api.ipify.org"; do
+    ip=$(curl --noproxy '*' -fsSL --max-time 8 -4 "$src" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ "$ip" != *:* ]] && ip_format_ok "$ip"; then echo "$ip"; return 0; fi
+  done
+  echo ""
+}
+
+# 只探 IPv6 的公网地址（裸地址输出，探不到输出空；探测源与 v4 对齐，
+# 同为四个——此前少了 api.ipify.org，纯 v6 机少一层回退）
+_get_ip6() {
+  local src ip=""
+  for src in "https://icanhazip.com" "https://ip.sb" "https://ifconfig.me/ip" "https://api.ipify.org"; do
+    ip=$(curl --noproxy '*' -fsSL --max-time 8 -6 "$src" 2>/dev/null | tr -d '[:space:]' || true)
+    if [[ "$ip" == *:* ]] && ip_format_ok "$ip"; then echo "$ip"; return 0; fi
+  done
+  echo ""
+}
+
+# $1（裸地址）是不是长在本机网卡上：IPv6 两边先展开归一再比，防写法
+# 不同误判。get_ip 拿它与探测结果交叉验证用
+_ip_is_local() {
+  local _want="$1" _a
+  if [[ "$_want" == *:* ]]; then
+    local _wn
+    _wn=$(ipv6_expand "$_want")
+    for _a in $(nic_ip_set); do
+      [[ "$_a" == *:* ]] || continue
+      [[ "$(ipv6_expand "$_a")" == "$_wn" ]] && return 0
+    done
+    return 1
+  fi
+  [[ " $(nic_ip_set) " == *" $_want "* ]]
+}
+
 get_ip() {
   # 配置里存过手填的公网 IP（auto.env 的 PUBLIC_IP）时优先用它：验解析、
   # 证书 SAN、链接生成都认这一个，不再重复探测/询问（格式与探测结果
@@ -3003,17 +3514,39 @@ get_ip() {
   fi
   # --noproxy '*' 是铁律的一部分：继承 shell 的 http_proxy 时取回的是
   # 代理出口 IP，它会被写进全部链接、sslip 域名、证书 SAN 与解析校验，
-  # 全脚本只许机器真实地址进这些地方，探测必须直连
-  local src ip=""
-  for src in "https://icanhazip.com" "https://ip.sb" "https://ifconfig.me/ip" "https://api.ipify.org"; do
-    ip=$(curl --noproxy '*' -fsSL --max-time 8 -4 "$src" 2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then echo "$ip"; return 0; fi
-  done
-  for src in "https://icanhazip.com" "https://ip.sb" "https://ifconfig.me/ip"; do
-    ip=$(curl --noproxy '*' -fsSL --max-time 8 -6 "$src" 2>/dev/null | tr -d '[:space:]' || true)
-    if [[ "$ip" == *:* && "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then echo "[$ip]"; return 0; fi
-  done
+  # 全脚本只许机器真实地址进这些地方，探测必须直连（在 _get_ip4/6 里）
+  # 选址口径：探测到的 v4 若长在本机网卡上，直接采用；不在网卡上时
+  # 它可能是 1:1 NAT 的公网 IP（入站照样通，如 Oracle 的公网 IP 本就
+  # 不在网卡上），也可能是共享 NAT 的出口（入站不通）——此时若同时
+  # 探到「长在本机网卡上」的公网 v6，优先用 v6（NAT v4＋独立公网
+  # v6 的双栈机此前会生成九条全指向死 v4 的链接）；没有这种 v6 才
+  # 沿用 v4（1:1 NAT 假设，与此前行为一致）
+  local _v4 _v6
+  _v4=$(_get_ip4)
+  if [[ -n "$_v4" ]]; then
+    if _ip_is_local "$_v4"; then echo "$_v4"; return 0; fi
+    _v6=$(_get_ip6)
+    if [[ -n "$_v6" ]] && _ip_is_local "$_v6"; then echo "[$_v6]"; return 0; fi
+    echo "$_v4"; return 0
+  fi
+  _v6=$(_get_ip6)
+  [[ -n "$_v6" ]] && { echo "[$_v6]"; return 0; }
   echo ""
+}
+
+# URL 百分号编码（链接里 userinfo 的密码部分用）：只放行 RFC 3986
+# 非保留字符，其余按字节编码。出厂密码都是 hex/base64url、编码后
+# 不变；防的是手改 env 把带 @ # ? / 的密码塞进来时链接静默损坏
+url_encode() {
+  local _s="$1" _out="" _c _i
+  for (( _i=0; _i<${#_s}; _i++ )); do
+    _c="${_s:_i:1}"
+    case "$_c" in
+      [A-Za-z0-9._~-]) _out+="$_c" ;;
+      *) printf -v _c '%%%02X' "'$_c"; _out+="$_c" ;;
+    esac
+  done
+  printf '%s' "$_out"
 }
 
 print_links() {
@@ -3039,13 +3572,13 @@ print_links() {
   vl_link="vless://${UUID}@${ip}:${PORT_REALITY}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI_REALITY}&fp=chrome&pbk=${PUBKEY}&sid=${SHORTID}&type=tcp&headerType=none#full-reality-${host}"
   vm_link="vmess://$(printf '{"add":"%s","aid":"0","host":"%s","id":"%s","net":"ws","path":"%s-vm","port":"%s","ps":"vm-ws-%s","tls":"","type":"none","v":"2"}' \
     "$ip_bare" "$SNI_SELF" "$UUID" "$UUID" "$PORT_VMESS" "$host" | b64)"
-  hy_link="hysteria2://${HY2_PASS}@${ip}:${PORT_HY2}/?insecure=1&sni=${SNI_HY2}#full-hy2-${host}"
-  tuic_link="tuic://${UUID}:${TUIC_PASS}@${ip}:${PORT_TUIC}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=${SNI_SELF}&insecure=1&allowInsecure=1&allow_insecure=1#full-tuic-${host}"
-  an_link="anytls://${ANYTLS_PASS}@${ip}:${PORT_ANYTLS}?&sni=${SNI_SELF}&allowInsecure=1&insecure=1#full-anytls-${host}"
+  hy_link="hysteria2://$(url_encode "$HY2_PASS")@${ip}:${PORT_HY2}/?insecure=1&sni=${SNI_HY2}#full-hy2-${host}"
+  tuic_link="tuic://${UUID}:$(url_encode "$TUIC_PASS")@${ip}:${PORT_TUIC}?congestion_control=bbr&udp_relay_mode=native&alpn=h3&sni=${SNI_SELF}&insecure=1&allowInsecure=1&allow_insecure=1#full-tuic-${host}"
+  an_link="anytls://$(url_encode "$ANYTLS_PASS")@${ip}:${PORT_ANYTLS}?sni=${SNI_SELF}&allowInsecure=1&insecure=1#full-anytls-${host}"
   ss_user=$(printf '%s' "${SS_METHOD}:${SS_KEY}" | base64 -w0 2>/dev/null | tr '+/' '-_' | tr -d '=')
   ss_link="ss://${ss_user}@${ip}:${PORT_SS}#full-ss-${host}"
-  tj_link="trojan://${TROJAN_PASS}@${ip}:${PORT_TROJAN}?security=tls&sni=${SNI_SELF}&allowInsecure=1&insecure=1#full-trojan-${host}"
-  nv_link="naive+https://${NAIVE_USER}:${NAIVE_PASS}@${ip}:${PORT_NAIVE}?sni=${SNI_SELF}&insecure=1&allowInsecure=1#full-naive-${host}"
+  tj_link="trojan://$(url_encode "$TROJAN_PASS")@${ip}:${PORT_TROJAN}?security=tls&sni=${SNI_SELF}&allowInsecure=1&insecure=1#full-trojan-${host}"
+  nv_link="naive+https://$(url_encode "$NAIVE_USER"):$(url_encode "$NAIVE_PASS")@${ip}:${PORT_NAIVE}?sni=${SNI_SELF}&insecure=1&allowInsecure=1#full-naive-${host}"
   # 域名链：地址就用域名本身（用户自己的域名或临时域名都直连源站；
   # 用户装完去面板开了黄云后，同一条链接经 CF 回源照样能用，不用换）
   local _vt_host="${TLS_DOMAIN:-$SNI_SELF}" _vt_addr="${TLS_DOMAIN:-$ip}" _vt_ins="&allowInsecure=1"
@@ -3161,10 +3694,31 @@ do_uninstall() {
     rm -f "${RESOLV_CONF:-/etc/resolv.conf}.sbox-bak"
     echo "[信息] 已还原装机时备份的原始 DNS 配置（resolv.conf）"
   fi
+  # 防火墙按装机记录逐条回收（记录文件在 SB_DIR 里，必须赶在删目录
+  # 之前做）：只删记录里有的，别人加的规则一概不碰
+  local _fw_cleaned=0
+  if [[ -f "$FW_RULES_FILE" ]]; then
+    local _pair
+    while IFS= read -r _pair; do
+      [[ -n "$_pair" ]] || continue
+      fw_apply_one delete "${_pair%/*}" "${_pair#*/}"
+    done < "$FW_RULES_FILE"
+    fw_reload_persist
+    _fw_cleaned=1
+    echo "[信息] 已按装机记录回收本脚本放行过的防火墙规则"
+  fi
+  # 删除前守卫：SB_DIR 为空或指到根目录时绝不执行 rm -rf（环境变量被
+  # 污染/误改时防误删），宁可中止卸载、留待人工处理
+  if [[ -z "${SB_DIR:-}" || "$SB_DIR" == "/" ]]; then
+    echo "[错误] 安装目录取值异常（SB_DIR=「${SB_DIR:-}」），已中止卸载删除，请检查后重试" >&2
+    return 1
+  fi
   rm -rf "$SB_DIR" "$LINKS_FILE"
   rm -f /var/log/sing-box-coexist.log
   echo "[信息] 卸载完成。以下装机改动未自动还原，请按需手动处理："
-  echo " - 防火墙放行规则（九个节点端口，以及签真证书时开过的 80/tcp）"
+  if (( _fw_cleaned == 0 )); then
+    echo " - 防火墙放行规则（没有装机记录可依：九个节点端口，以及签真证书时可能开过的 80/tcp，请自行清理）"
+  fi
   if [[ -f /etc/selinux/config ]] && grep -q '^SELINUX=permissive' /etc/selinux/config 2>/dev/null; then
     echo " - SELinux 当前为 permissive（装机时可能由本脚本从 enforcing 切换）"
   fi
@@ -3233,7 +3787,7 @@ do_menu() {
         PORT_VTLS=$(pick_vtls_port "$used")
         save_env
         if apply_write_config; then
-          open_firewall; restart_service; start_argo
+          open_firewall; restart_service || true; start_argo
           state_clear_backup
           argo_port_change_note
           print_links
@@ -3249,7 +3803,7 @@ do_menu() {
           if apply_write_config; then
             # gen_identity 连端口一起重随机：新端口必须补防火墙放行，
             # 漏了就是服务在跑、外部连不进（云安全组仍需手动同步）
-            open_firewall; restart_service; start_argo
+            open_firewall; restart_service || true; start_argo
             state_clear_backup
             argo_port_change_note
             print_links
