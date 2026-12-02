@@ -3050,13 +3050,27 @@ EOF
   return 1
 }
 
-# 确保 cloudflared 已下载：缺失时按架构拉取锁定版本的官方二进制，
-# 按 GitHub API 公布的资产 sha256 摘要校验后才落地（它要常驻 systemd
-# 以 root 运行，供应链口径与核心一致：不跟 latest、摘要取不到与校验
-# 不通过分开报、都放弃不用）。成功输出路径，失败返回 1
+# 确保 cloudflared 已就位且是锁定版本：缺失时按架构拉取锁定版本的
+# 官方二进制，按 GitHub API 公布的资产 sha256 摘要校验后才落地（它要
+# 常驻 systemd 以 root 运行，供应链口径与核心一致：不跟 latest、摘要
+# 取不到与校验不通过分开报、都放弃不用）。已存在的存量二进制同样要
+# 过这一关：版本与锁定一致才沿用，不一致或查不到版本一律重拉校验
+# 替换——否则旧装机当年裸下载、从没验过的二进制会被一直沿用，锁定
+# 对升级用户等于不存在。替换只换文件、不在这里停服务，正在跑的
+# Argo 由既有重启流程换上新二进制。成功输出路径，失败返回 1
 ensure_cloudflared() {
   local cf="$SB_DIR/cloudflared"
-  if [[ ! -x "$cf" ]]; then
+  local _fetch=1
+  if [[ -x "$cf" ]]; then
+    local _cur
+    _cur=$("$cf" --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -n 1 || true)
+    if [[ "$_cur" == "$CLOUDFLARED_VERSION" ]]; then
+      _fetch=0
+    else
+      echo "[信息] 已存在的 cloudflared 版本（${_cur:-查不到}）与锁定版本 v${CLOUDFLARED_VERSION} 不一致，重新下载并校验…" >&2
+    fi
+  fi
+  if (( _fetch )); then
     echo "[信息] 下载 cloudflared v${CLOUDFLARED_VERSION}…" >&2
     # cloudflared 的资产命名与 sing-box 不同：官方没有 armv7 资产，arm 版即给 armv7 用；
     # 且菜单路径下 ARCH 可能未设置，这里按 uname 现算，不依赖 detect_arch
@@ -3536,9 +3550,13 @@ get_ip() {
 
 # URL 百分号编码（链接里 userinfo 的密码部分用）：只放行 RFC 3986
 # 非保留字符，其余按字节编码。出厂密码都是 hex/base64url、编码后
-# 不变；防的是手改 env 把带 @ # ? / 的密码塞进来时链接静默损坏
+# 不变；防的是手改 env 把带 @ # ? / 的密码塞进来时链接静默损坏。
+# 必须按字节迭代：UTF-8 locale 下 bash 的 ${#s}/下标/\'c 都按字符走，
+# 中文等多字节字符会被编成单个 %<码点> 而不是逐字节 %XX，编出来的
+# 链接是错的——LC_ALL=C 局部锁定后三者都按字节，ASCII 输出不变
 url_encode() {
   local _s="$1" _out="" _c _i
+  local LC_ALL=C
   for (( _i=0; _i<${#_s}; _i++ )); do
     _c="${_s:_i:1}"
     case "$_c" in
