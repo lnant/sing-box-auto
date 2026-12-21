@@ -18,8 +18,14 @@ jobs:
         run: echo "ver=$(cat CORE_VERSION)" >> "$GITHUB_OUTPUT"
       - name: 查询上游最新正式版
         id: up
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          tag=$(curl -fsSL https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name)
+          tag=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r .tag_name)
+          case "$tag" in
+            v[0-9]*) ;;
+            *) echo "上游版本号异常：[$tag]，中止" >&2; exit 1 ;;
+          esac
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "上游最新：$tag，仓库锁定：v${{ steps.cur.outputs.ver }}"
       - name: 判断是否需要构建
@@ -37,8 +43,15 @@ jobs:
           go-version: stable
       - name: 编译双架构
         if: steps.need.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.up.outputs.tag }}
         run: |
-          git clone --depth 1 --branch "${{ steps.up.outputs.tag }}" https://github.com/SagerNet/sing-box.git src
+          for i in 1 2 3; do
+            rm -rf src
+            git clone --depth 1 --branch "$TAG" https://github.com/SagerNet/sing-box.git src && break
+            [ "$i" = 3 ] && exit 1
+            sleep 10
+          done
           cd src
           export CGO_ENABLED=0 GOFLAGS=-mod=mod
           for arch in amd64 arm64; do
